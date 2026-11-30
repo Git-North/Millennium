@@ -31,6 +31,13 @@ fail() { echo "[lbk] ERROR: $*" >&2; exit 1; }
 
 sign_binary() {
     local f="$1"
+    # Self-made certificate for the launcher only: it is what macOS ties permissions to. The rest stays ad hoc, and no
+    # hardened runtime, as both need Apple's certificate to work well (not tried). [Claude Opus 5.5, 2026-12-01]
+    if [[ -n "${LBK_LAUNCHER_IDENTITY:-}" && "$(basename "${f}")" == "steam_osx" ]]; then
+        codesign --force --sign "${LBK_LAUNCHER_IDENTITY}" --keychain "${LBK_LAUNCHER_KEYCHAIN}" \
+            --identifier "$(plutil -extract CFBundleIdentifier raw "${STAGE}/app/Info.plist.xml")" "${f}"
+        return
+    fi
     if [ -z "${SIGN_IDENTITY}" ]; then
         codesign -f -s - "${f}"
         return
