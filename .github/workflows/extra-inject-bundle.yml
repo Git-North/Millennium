@@ -27,6 +27,9 @@ concurrency:
 
 permissions:
   contents: write
+  # For the attestation: GitHub's identity token for this run, and storing the result.
+  id-token: write
+  attestations: write
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -243,6 +246,19 @@ jobs:
           path: ${{ runner.temp }}/dist/*.torrent
           if-no-files-found: error
 
+      # GitHub signs which commit, workflow and run made these files, so anyone can check that the release was built here.
+      # The programs inside are listed too, so an installed copy can be checked. Before publishing: no attestation, no
+      # release. It does not cover what the build downloads or takes from a cache. [Claude Opus 5.5, 2026-12-01]
+      - name: Attest the build
+        if: github.ref_name == github.event.repository.default_branch
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist/${{ steps.bundle.outputs.name }}.tar.gz
+            ${{ runner.temp }}/dist/millennium-darwin-arm64.tar.gz
+            ${{ runner.temp }}/dist/${{ steps.bundle.outputs.name }}/runtime/steam_osx
+            ${{ runner.temp }}/dist/${{ steps.bundle.outputs.name }}/runtime/libmillennium*
+
       - name: Publish the release
         if: github.ref_name == github.event.repository.default_branch
         shell: bash
@@ -255,7 +271,7 @@ jobs:
         run: |
           dist="${RUNNER_TEMP}/dist"
           cat > notes.md <<EOF
-          Complete macOS build of Millennium (Apple Silicon) from commit ${GITHUB_SHA}, with MILLENNIUM_EXTRA_INSERT_LIBRARIES support. It is upstream's own build, ad-hoc signed.
+          Complete macOS build of Millennium (Apple Silicon) from commit ${GITHUB_SHA}, with MILLENNIUM_EXTRA_INSERT_LIBRARIES support. It is upstream's own build. No Apple certificate is used.
 
           **Install with Homebrew (recommended)**
 
@@ -292,6 +308,16 @@ jobs:
           Then run the install command it prints.
 
           With either method, the wrapper app comes with MILLENNIUM_EXTRA_INSERT_LIBRARIES already set.
+
+          **Check where it was built**
+
+          GitHub attests each build: which commit and workflow made it, on GitHub's own runner. It doesn't cover what the build downloads or takes from a cache. With the GitHub CLI:
+
+          \`\`\`sh
+          gh attestation verify millennium-darwin-arm64.tar.gz --repo ${GH_REPO} --signer-workflow ${GH_REPO}/.github/workflows/extra-inject-bundle.yml --source-ref refs/heads/${GITHUB_REF_NAME} --source-digest ${GITHUB_SHA} --deny-self-hosted-runners
+          \`\`\`
+
+          The programs in an installed copy (\`~/Library/Application Support/Millennium/runtime/current\`) can be checked the same way.
 
           **Download with BitTorrent**
 
