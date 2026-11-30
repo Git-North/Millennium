@@ -6,7 +6,9 @@ name: extra-inject bundle
 # extra-inject change is added to this run's checkout first, so the branch stays free of it and syncing never conflicts.
 # Before "latest-build" is replaced, scripts/macos/extra-inject/keep-previous-release.sh keeps the build that is there:
 # as a release of its own if it is based on another Millennium version, otherwise only as a git tag on its commit.
-# It needs no secrets: the bundle is ad-hoc signed, as upstream's build is without a signing certificate.
+# It needs no secrets: the bundle is ad-hoc signed, as upstream's build is without a signing certificate. Optional: with the
+# repository variable LAUNCHER_SIGNING set to "on", the launcher is signed with the self-made certificate from the
+# environment launcher-signing (see make-signing-cert.sh), so macOS should keep its permissions after an update.
 # It runs on GitHub's standard macOS runner, which is free for a public repository (a fork of a public repository is
 # public). To use your own Mac instead, for a private repository, set the repository variable EXTRA_INJECT_RUNNER to
 # ["self-hosted","macOS","ARM64"] (Settings > Secrets and variables > Actions > Variables).
@@ -38,6 +40,8 @@ jobs:
     # Xcode on macos-14 ships a libc++ too old for this tree; macos-15 has a current one.
     runs-on: ${{ fromJSON(vars.EXTRA_INJECT_RUNNER || '"macos-15"') }}
     timeout-minutes: 120
+    # Only for signed builds of the default branch; the environment itself refuses other branches. [Claude Opus 5.5, 2026-12-01]
+    environment: ${{ vars.LAUNCHER_SIGNING == 'on' && github.ref_name == github.event.repository.default_branch && 'launcher-signing' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -115,12 +119,44 @@ jobs:
       - name: Build
         run: bash scripts/macos/lbk/build.sh arm64
 
-      # bundle.sh signs ad hoc, checks every binary, and dry-runs the installer against the result.
+      # A keychain of its own, so the runner's is left alone. No certificate is an error: an unsigned build would make
+      # macOS ask everyone again. After the build, so no build step sees the key. [Claude Opus 5.5, 2026-12-01]
+      - name: Import the launcher's certificate
+        id: launcher
+        if: vars.LAUNCHER_SIGNING == 'on' && github.ref_name == github.event.repository.default_branch
+        shell: bash
+        env:
+          P12: ${{ secrets.LAUNCHER_P12 }}
+          P12_PASSWORD: ${{ secrets.LAUNCHER_P12_PASSWORD }}
+        run: |
+          [ -n "$P12" ] && [ -n "$P12_PASSWORD" ] ||
+            { echo "::error::LAUNCHER_SIGNING is on, but LAUNCHER_P12 or LAUNCHER_P12_PASSWORD is missing"; exit 1; }
+          keychain="${RUNNER_TEMP}/launcher.keychain-db"
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::${password}"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          p12="${RUNNER_TEMP}/launcher.p12"
+          (umask 077 && printf '%s' "$P12" | base64 --decode > "$p12")
+          security import "$p12" -k "$keychain" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign > /dev/null
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          # Without -v: a self-made certificate is not trusted, but codesign can sign with it.
+          identity="$(security find-identity -p codesigning "$keychain" | awk '/[0-9A-F]{40}/ && !n++ {print $2}')"
+          [ -n "$identity" ] || { echo "::error::no signing identity in LAUNCHER_P12"; exit 1; }
+          echo "identity=${identity}" >> "$GITHUB_OUTPUT"
+          echo "keychain=${keychain}" >> "$GITHUB_OUTPUT"
+
+      # bundle.sh signs (ad hoc, the launcher with its certificate if there is one), checks every binary, and dry-runs the
+      # installer against the result.
       - name: Assemble and verify the bundle
         id: bundle
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          LBK_LAUNCHER_IDENTITY: ${{ steps.launcher.outputs.identity }}
+          LBK_LAUNCHER_KEYCHAIN: ${{ steps.launcher.outputs.keychain }}
         run: |
           dist="${RUNNER_TEMP}/dist"
           bash scripts/macos/lbk/bundle.sh "$VERSION" arm64 "$dist"
@@ -131,9 +167,17 @@ jobs:
             grep -q MILLENNIUM_EXTRA_INSERT_LIBRARIES "$dist/$name/runtime/$f" ||
               { echo "::error::$f does not contain the extra-inject change"; exit 1; }
           done
+          if [ -n "$LBK_LAUNCHER_IDENTITY" ]; then
+            codesign -d -r- "$dist/$name/runtime/steam_osx" 2>&1 | grep -i "leaf = H\"${LBK_LAUNCHER_IDENTITY}\"" ||
+              { echo "::error::the launcher is not signed with its certificate"; exit 1; }
+          fi
           cp "$dist/${name}.tar.gz" "$dist/millennium-darwin-arm64.tar.gz"
           echo "name=${name}" >> "$GITHUB_OUTPUT"
           ls -l "$dist"
+
+      - name: Remove the launcher's certificate
+        if: always() && steps.launcher.outcome != 'skipped'
+        run: security delete-keychain "${RUNNER_TEMP}/launcher.keychain-db" || true
 
       - name: Upload the bundle
         uses: actions/upload-artifact@v4
