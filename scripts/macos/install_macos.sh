@@ -305,7 +305,11 @@ install_wrapper_app_bundle() {
     install_data_file "${APP_INFO_TEMPLATE}" "${app_contents_dir}/Info.plist"
     install_data_file "${APP_ICON_SOURCE}" "${app_resources_dir}/AppIcon.icns"
 
-    install_symlink "${runtime_dir}/${WRAPPER_EXECUTABLE_NAME}" "${app_macos_dir}/${WRAPPER_EXECUTABLE_NAME}"
+    # The launcher is a real file in the app; the rest stay links. Why: macOS follows a link and then ties permissions
+    # (Screen Recording) to the loose file, not to the app. The old link goes first, as install may write through it.
+    # [Claude Opus 5.5, 2026-12-01]
+    remove_path_recursive "${app_macos_dir}/${WRAPPER_EXECUTABLE_NAME}"
+    install_file "${runtime_dir}/${WRAPPER_EXECUTABLE_NAME}" "${app_macos_dir}/${WRAPPER_EXECUTABLE_NAME}"
     install_symlink "${runtime_dir}/${WRAPPER_BOOTSTRAP_ARTIFACT}" "${app_macos_dir}/${WRAPPER_BOOTSTRAP_ARTIFACT}"
 
     local artifact=""

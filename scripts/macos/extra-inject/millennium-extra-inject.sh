@@ -27,6 +27,7 @@ MIN_MACOS="${MACOSX_DEPLOYMENT_TARGET:-13.3}"   # upstream's own minimum
 BRANCH="${BRANCH:-extra-insert-libraries}"
 SRC="$WORK/src"
 BUILD="$SRC/build-bs"
+GLOBAL_APP="${GLOBAL_APP:-/Applications/Steam Millennium.app}"
 MARKER="MILLENNIUM_EXTRA_INSERT_LIBRARIES"
 # What the wrapper app's Info.plist sets MILLENNIUM_EXTRA_INSERT_LIBRARIES to: ':'-separated dylib paths.
 LIBRARIES="${EXTRA_INJECT_DEFAULT_LIBRARIES:-/Applications/Steam.app/Contents/MacOS/protonish.dylib}"
@@ -45,6 +46,20 @@ runtime_name() {
 candidates() {
     name=$(runtime_name)
     [ -z "$name" ] || printf '%s\n' "$name" "lbk-v$name" "lbk-$name" "v$name"
+    return 0
+}
+
+# Gives the wrapper apps the runtime's launcher. Why: their steam_osx is a real file (see install_macos.sh), so a new one in
+# the runtime would not be used. Links (older installs) and missing apps are left alone. New inode: see cmd_install.
+# [Claude Opus 5.5, 2026-12-01]
+sync_apps() {
+    for app in "$GLOBAL_APP" "$HOME/Applications/Steam Millennium.app"; do
+        launcher="$app/Contents/MacOS/steam_osx"
+        if [ -f "$launcher" ] && [ ! -L "$launcher" ]; then
+            rsync -a -I "$RUNTIME/current/steam_osx" "$launcher" || die "could not update $launcher"
+            echo "updated the launcher in $app"
+        fi
+    done
     return 0
 }
 
@@ -353,6 +368,7 @@ cmd_install() {
         xattr -d com.apple.quarantine "$RUNTIME/current/$f" 2> /dev/null || true
     done
     echo "installed the files from $from into $RUNTIME/current"
+    sync_apps
     echo "backup: $backup   (undo with: $0 restore)"
     cmd_status || true
 }
@@ -363,6 +379,7 @@ cmd_restore() {
     ! steam_running || die "quit Steam first"
     rsync -a -I "$latest/" "$RUNTIME/current/" || die "could not restore $latest"   # new inodes, see cmd_install
     echo "restored $latest"
+    sync_apps
 }
 
 case "${1:-}" in
