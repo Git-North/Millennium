@@ -135,16 +135,16 @@ jobs:
           [ -n "$P12" ] && [ -n "$P12_OPENER" ] ||
             { echo "::error::LAUNCHER_SIGNING is on, but LAUNCHER_P12 or LAUNCHER_P12_PASSWORD is missing"; exit 1; }
           keychain="${RUNNER_TEMP}/launcher.keychain-db"
-          password="$(openssl rand -hex 24)"
-          echo "::add-mask::${password}"
-          security create-keychain -p "$password" "$keychain"
+          unlock="$(openssl rand -hex 24)"
+          echo "::add-mask::${unlock}"
+          security create-keychain -p "$unlock" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$unlock" "$keychain"
           p12="${RUNNER_TEMP}/launcher.p12"
           (umask 077 && printf '%s' "$P12" | base64 --decode > "$p12")
           security import "$p12" -k "$keychain" -P "$P12_OPENER" -f pkcs12 -T /usr/bin/codesign > /dev/null
           rm -f "$p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$unlock" "$keychain" > /dev/null
           # Without -v: a self-made certificate is not trusted, but codesign can sign with it.
           identity="$(security find-identity -p codesigning "$keychain" | awk '/[0-9A-F]{40}/ && !n++ {print $2}')"
           [ -n "$identity" ] || { echo "::error::no signing identity in LAUNCHER_P12"; exit 1; }
