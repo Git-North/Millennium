@@ -127,9 +127,9 @@ jobs:
         shell: bash
         env:
           P12: ${{ secrets.LAUNCHER_P12 }}
-          P12_PASSWORD: ${{ secrets.LAUNCHER_P12_PASSWORD }}
+          P12_OPENER: ${{ secrets.LAUNCHER_P12_PASSWORD }}
         run: |
-          [ -n "$P12" ] && [ -n "$P12_PASSWORD" ] ||
+          [ -n "$P12" ] && [ -n "$P12_OPENER" ] ||
             { echo "::error::LAUNCHER_SIGNING is on, but LAUNCHER_P12 or LAUNCHER_P12_PASSWORD is missing"; exit 1; }
           keychain="${RUNNER_TEMP}/launcher.keychain-db"
           password="$(openssl rand -hex 24)"
@@ -139,7 +139,7 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           p12="${RUNNER_TEMP}/launcher.p12"
           (umask 077 && printf '%s' "$P12" | base64 --decode > "$p12")
-          security import "$p12" -k "$keychain" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign > /dev/null
+          security import "$p12" -k "$keychain" -P "$P12_OPENER" -f pkcs12 -T /usr/bin/codesign > /dev/null
           rm -f "$p12"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
           # Without -v: a self-made certificate is not trusted, but codesign can sign with it.
