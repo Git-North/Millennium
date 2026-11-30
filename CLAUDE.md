@@ -18,8 +18,8 @@ used on Apple Silicon macOS with Steam's publicbeta and Proton-ish.
 
 - "Steam Millennium.app" (in /Applications) is a wrapper. Its `MacOS/steam_osx` is a real file, because macOS ties
   permissions like Screen Recording to the app only then. The other `MacOS/` entries are symlinks into
-  `~/Library/Application Support/Millennium/runtime/current/` (a symlink to a versioned folder). `millennium-extra-inject.sh
-  install` replaces only the runtime's `steam_osx`, so rerun `install_macos.sh` to update the app's copy.
+  `~/Library/Application Support/Millennium/runtime/current/` (a symlink to a versioned folder). `install_macos.sh` and
+  `millennium-extra-inject.sh install`/`restore` update the app's copy too.
 - `src/bootstrap/macos/steam_launcher.cc` builds the launcher `steam_osx`. It execs Steam's real `steam_osx` with
   `DYLD_INSERT_LIBRARIES` = `libmillennium_bootstrap.dylib`, `libmillennium_child_hook.dylib`, then the extras from
   `MILLENNIUM_EXTRA_INSERT_LIBRARIES` (Proton-ish's `/Applications/Steam.app/Contents/MacOS/protonish.dylib`).
