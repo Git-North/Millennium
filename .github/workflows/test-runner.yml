@@ -1,0 +1,142 @@
+# Temporary: builds on two runners and compares, with a throwaway certificate. Publishes nothing; the branch is not merged.
+# [Claude Opus 5.5, 2026-12-01]
+name: TEMPORARY runner test
+on:
+  push:
+    branches:
+    - test/macos-26-runner
+permissions:
+  contents: read
+env:
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+  KIT: scripts/macos/extra-inject
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - macos-15
+        - macos-26
+    runs-on: "${{ matrix.runner }}"
+    timeout-minutes: 60
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Read upstream's build settings
+      id: settings
+      shell: bash
+      run: |
+        wf=.github/workflows/lbk-macos-release.yml
+        target=$(sed -n 's/^  MACOSX_DEPLOYMENT_TARGET: "\(.*\)"/\1/p' "$wf" | head -n 1)
+        openssl=$(sed -n 's/^  OPENSSL_VERSION: "\(.*\)"/\1/p' "$wf" | head -n 1)
+        [ -n "$target" ] || { echo "::warning::MACOSX_DEPLOYMENT_TARGET not found in $wf; using 13.3"; target=13.3; }
+        [ -n "$openssl" ] || { echo "::warning::OPENSSL_VERSION not found in $wf; using 3.5.9"; openssl=3.5.9; }
+        echo "MACOSX_DEPLOYMENT_TARGET=$target" >> "$GITHUB_ENV"
+        echo "OPENSSL_VERSION=$openssl" >> "$GITHUB_ENV"
+        echo "target=$target" >> "$GITHUB_OUTPUT"
+        echo "openssl=$openssl" >> "$GITHUB_OUTPUT"
+    - name: Select Xcode
+      if: runner.environment == 'github-hosted'
+      uses: maxim-lobanov/setup-xcode@v1
+      with:
+        xcode-version: '26.2'
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+    - name: Setup Rust
+      run: |
+        command -v rustup > /dev/null || { echo "::error::rustup is not installed on this runner (brew install rustup)"; exit 1; }
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+        rustc --version
+    - name: Install build tools
+      run: |
+        brew install ninja cmake || true
+        cmake --version
+        clang --version
+    - name: Add the extra-inject change to this checkout
+      shell: bash
+      env:
+        EXTRA_INJECT_DEFAULT_LIBRARIES: "${{ vars.EXTRA_INJECT_LIBRARIES }}"
+      run: |
+        sh "$KIT/millennium-extra-inject.sh" patch-tree .
+        git status --short
+    - name: Cache OpenSSL
+      uses: actions/cache@v4
+      with:
+        path: build/lbk-deps/arm64
+        key: test-openssl-${{ steps.settings.outputs.openssl }}-${{ matrix.runner
+          }}-v1
+    - name: Build
+      run: bash scripts/macos/lbk/build.sh arm64
+    - name: Write the import step
+      shell: bash
+      env:
+        STEP: |
+          [ -n "$P12" ] && [ -n "$P12_OPENER" ] ||
+            { echo "::error::LAUNCHER_SIGNING is on, but LAUNCHER_P12 or LAUNCHER_P12_PASSWORD is missing"; exit 1; }
+          keychain="${RUNNER_TEMP}/launcher.keychain-db"
+          unlock="$(openssl rand -hex 24)"
+          echo "::add-mask::${unlock}"
+          security create-keychain -p "$unlock" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$unlock" "$keychain"
+          p12="${RUNNER_TEMP}/launcher.p12"
+          (umask 077 && printf '%s' "$P12" | base64 --decode > "$p12")
+          security import "$p12" -k "$keychain" -P "$P12_OPENER" -f pkcs12 -T /usr/bin/codesign > /dev/null
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$unlock" "$keychain" > /dev/null
+          # codesign on macos-15 finds the key only in a listed keychain, also with --keychain. Deleting the keychain takes it
+          # off the list. Same as in lbk-macos-release.yml. [Claude Opus 5.5, 2026-12-01]
+          existing="$(security list-keychains -d user | tr -d '"' | xargs)"
+          # shellcheck disable=SC2086  # one word per keychain
+          security list-keychains -d user -s "$keychain" $existing
+          # Without -v: a self-made certificate is not trusted, but codesign can sign with it.
+          identity="$(security find-identity -p codesigning "$keychain" | awk '/[0-9A-F]{40}/ && !n++ {print $2}')"
+          [ -n "$identity" ] || { echo "::error::no signing identity in LAUNCHER_P12"; exit 1; }
+          echo "identity=${identity}" >> "$GITHUB_OUTPUT"
+          echo "keychain=${keychain}" >> "$GITHUB_OUTPUT"
+      run: 'printf ''%s'' "$STEP" > "${RUNNER_TEMP}/import-listed.sh"
+
+'
+    - name: Sign, assemble, record
+      shell: bash
+      run: |
+        set +e
+        dist="${RUNNER_TEMP}/dist"
+        sw_vers -productVersion; xcodebuild -version | head -1
+        NAME="Throwaway Test" sh scripts/macos/extra-inject/make-signing-cert.sh "${RUNNER_TEMP}/cert" > /dev/null
+        export P12 P12_OPENER
+        P12="$(cat "${RUNNER_TEMP}/cert/launcher.p12.b64")"; P12_OPENER="$(cat "${RUNNER_TEMP}/cert/password.txt")"
+        echo "::add-mask::${P12}"; echo "::add-mask::${P12_OPENER}"
+        for mode in listed unlisted; do
+          step="${RUNNER_TEMP}/import-listed.sh"
+          [ "$mode" = unlisted ] && { grep -v 'list-keychains' "$step" > "${RUNNER_TEMP}/import-unlisted.sh"; step="${RUNNER_TEMP}/import-unlisted.sh"; }
+          out="${RUNNER_TEMP}/out-$mode"; : > "$out"
+          GITHUB_OUTPUT="$out" bash -eo pipefail "$step" > /dev/null; echo "RESULT $mode import exit $?"
+          id="$(sed -n 's/^identity=//p' "$out")"; kc="$(sed -n 's/^keychain=//p' "$out")"
+          cp "$(find build/osx-release -type f -name steam_osx -not -path '*/CMakeFiles/*' | head -1)" "${RUNNER_TEMP}/steam_osx"
+          codesign --force --sign "$id" --keychain "$kc" --identifier com.steamhomebrew.millennium.wrapper "${RUNNER_TEMP}/steam_osx"; echo "RESULT $mode sign exit $?"
+          if [ "$mode" = listed ]; then
+            LBK_LAUNCHER_IDENTITY="$id" LBK_LAUNCHER_KEYCHAIN="$kc" bash scripts/macos/lbk/bundle.sh "0-test.${{ matrix.runner }}" arm64 "$dist" > "${RUNNER_TEMP}/bundle.log" 2>&1; echo "RESULT bundle exit $?"; tail -5 "${RUNNER_TEMP}/bundle.log"
+            codesign -d -r- "$dist"/*/runtime/steam_osx 2>&1 | grep -ci "leaf = H\"$id\""
+          fi
+          security delete-keychain "$kc"
+        done
+        for f in "$dist"/*/runtime/steam_osx "$dist"/*/runtime/lib*; do n="$(basename "$f")"; echo "FACT $n $(vtool -show-build "$f" | awk '/minos|sdk/{printf "%s=%s ",$1,$2}')"; { otool -L "$f" | tail -n +2 | awk '{print $1}' | sort; nm -u "$f" | sort; nm -gU "$f" | awk '{print $NF}' | sort; } > "$dist/$n.facts" 2>/dev/null; done
+        rm -rf "${RUNNER_TEMP}/cert"
+        ls "$dist"
+        [ -d "$dist" ]
+    - name: Upload
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-${{ matrix.runner }}
+        path: "${{ runner.temp }}/dist"
+        retention-days: 1
