@@ -19,7 +19,7 @@ name: SonarQube
 #   repository secret SONAR_TOKEN to a token with Execute Analysis permission; SONAR_PROJECT_KEY optionally overrides
 #   the project key (Git-North_Millennium). Without SONAR_TOKEN the job fails with an error.
 # - SONAR_RUNNER (repository variable, optional) sets the runner labels as JSON, e.g. ["self-hosted","macOS","ARM64"];
-#   unset means macos-15. It applies to pushes and manual runs only: pull requests always use GitHub's macos-15 runner,
+#   unset means macos-26. It applies to pushes and manual runs only: pull requests always use GitHub's macos-26 runner,
 #   so PR-controlled build code never runs on a persistent self-hosted machine.
 # - When the analysis cannot run (a fork PR in Cloud mode, or Server mode without SONAR_TOKEN) the job fails instead of
 #   passing, so a required check never turns green without a quality-gate result.
@@ -48,7 +48,7 @@ env:
 jobs:
   analysis:
     # Same runner as the bundle workflow: Xcode on macos-14 ships a libc++ too old for this tree.
-    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.SONAR_RUNNER || '"macos-15"') }}
+    runs-on: ${{ fromJSON(github.event_name != 'pull_request' && vars.SONAR_RUNNER || '"macos-26"') }}
     timeout-minutes: 90
     steps:
       - name: Choose SonarQube Cloud or Server
@@ -107,7 +107,7 @@ jobs:
         if: steps.mode.outputs.run == 'true' && runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
-          xcode-version: latest-stable
+          xcode-version: "26.2" # same as the bundle workflow
 
       - name: Setup Bun
         if: steps.mode.outputs.run == 'true'
@@ -134,7 +134,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/lbk-deps/arm64
-          key: lbk-openssl-${{ steps.settings.outputs.openssl }}-arm64-${{ steps.settings.outputs.target }}-macos-15-v1
+          key: lbk-openssl-${{ steps.settings.outputs.openssl }}-arm64-${{ steps.settings.outputs.target }}-macos-26-v1
 
       # The C/C++ analyzer reads build/osx-release/compile_commands.json. The osx-release preset does not set
       # CMAKE_EXPORT_COMPILE_COMMANDS, so it is turned on through CMake's environment variable of the same name.
