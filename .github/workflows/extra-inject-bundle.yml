@@ -278,22 +278,24 @@ jobs:
           Quit Steam before installing, upgrading or uninstalling.
 
           \`\`\`sh
-          brew tap git-north/millennium https://github.com/Git-North/Millennium
-          brew trust git-north/millennium
-          brew install --cask git-north/millennium/millennium
+          brew tap git-north/lavabo
+          brew trust git-north/lavabo
+          brew install --cask git-north/lavabo/millennium
           \`\`\`
 
           Update:
 
           \`\`\`sh
-          brew upgrade --cask --greedy git-north/millennium/millennium
+          brew upgrade --cask git-north/lavabo/millennium
           \`\`\`
 
           Uninstall (keeps plugins and config):
 
           \`\`\`sh
-          brew uninstall --cask git-north/millennium/millennium
+          brew uninstall --cask git-north/lavabo/millennium
           \`\`\`
+
+          If you installed from the old tap inside this repository, run \`brew uninstall --cask git-north/millennium/millennium\` and \`brew untap git-north/millennium\` first. Plugins and config stay.
 
           Add \`--zap\` to also move \`~/Library/Application Support/Millennium\`, which holds them, to the Trash.
 
@@ -343,3 +345,52 @@ jobs:
             "$dist/${NAME}.tar.gz.torrent" "$dist/${NAME}.tar.gz.sha256.torrent" \
             "$dist/millennium-darwin-arm64.tar.gz.torrent" \
             --target "$GITHUB_SHA" --title "Build of ${NAME}" --notes-file notes.md --latest
+
+      # Makes an hour-long token for Git-North/homebrew-lavabo from the tap's GitHub App (variable TAP_APP_CLIENT_ID,
+      # secret TAP_APP_PRIVATE_KEY), limited to that repo's contents. Why an app, not a personal token: nothing
+      # expires to renew, and the access is not tied to a person. Skipped when the app is not set up.
+      # [Claude Opus 5.5, 2026-12-13]
+      - name: Get a token for the Homebrew tap
+        id: tap-token
+        if: github.ref_name == github.event.repository.default_branch && github.repository == 'Git-North/Millennium' && vars.TAP_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: Git-North
+          repositories: homebrew-lavabo
+          permission-contents: write
+
+      # Sets the cask in Git-North/homebrew-lavabo, the one tap for all of Git-North's projects, to this build with the
+      # tap's own bin/update-cask. Without the app's token the release still stands and the step only warns, so
+      # a missing app never blocks a build. [Claude Opus 5.5, 2026-12-13]
+      - name: Update the Homebrew tap
+        # Only the real repo updates the shared tap: a fork's checksum would not match the release the cask
+        # downloads. [Claude Opus 5.5, 2026-12-13]
+        if: github.ref_name == github.event.repository.default_branch && github.repository == 'Git-North/Millennium'
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NAME: ${{ steps.bundle.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::the tap GitHub App is not set up (TAP_APP_CLIENT_ID, TAP_APP_PRIVATE_KEY), so git-north/lavabo still has the previous Millennium build"
+            exit 0
+          fi
+          sha=$(awk '{print $1}' "${RUNNER_TEMP}/dist/${NAME}.tar.gz.sha256")
+          # Skips a stale run (a rerun, or a manual run of an old commit) so it cannot put an older build back over a
+          # newer one; and removes the tap checkout, whose .git/config holds the token, when the step ends.
+          # Why: both raised by Sourcery on the PR. [Claude Opus 5.5, 2026-12-13]
+          head=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/${DEFAULT_BRANCH}" | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::warning::${GITHUB_SHA} is no longer the head of ${DEFAULT_BRANCH} (${head}), so the tap is left alone"
+            exit 0
+          fi
+          tap="${RUNNER_TEMP}/homebrew-lavabo"
+          rm -rf "$tap"
+          trap 'rm -rf "$tap"' EXIT
+          git clone -q --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/Git-North/homebrew-lavabo.git" "$tap"
+          "$tap/bin/update-cask" millennium "$VERSION" "$sha"
