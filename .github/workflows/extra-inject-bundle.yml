@@ -278,21 +278,21 @@ jobs:
           Quit Steam before installing, upgrading or uninstalling.
 
           \`\`\`sh
-          brew tap git-north/tap
-          brew trust git-north/tap
-          brew install --cask git-north/tap/millennium
+          brew tap git-north/lavabo
+          brew trust git-north/lavabo
+          brew install --cask git-north/lavabo/millennium
           \`\`\`
 
           Update:
 
           \`\`\`sh
-          brew upgrade --cask git-north/tap/millennium
+          brew upgrade --cask git-north/lavabo/millennium
           \`\`\`
 
           Uninstall (keeps plugins and config):
 
           \`\`\`sh
-          brew uninstall --cask git-north/tap/millennium
+          brew uninstall --cask git-north/lavabo/millennium
           \`\`\`
 
           If you installed from the old tap inside this repository, run \`brew uninstall --cask git-north/millennium/millennium\` and \`brew untap git-north/millennium\` first. Plugins and config stay.
@@ -346,7 +346,7 @@ jobs:
             "$dist/millennium-darwin-arm64.tar.gz.torrent" \
             --target "$GITHUB_SHA" --title "Build of ${NAME}" --notes-file notes.md --latest
 
-      # Makes an hour-long token for Git-North/homebrew-tap from the tap's GitHub App (variable TAP_APP_CLIENT_ID,
+      # Makes an hour-long token for Git-North/homebrew-lavabo from the tap's GitHub App (variable TAP_APP_CLIENT_ID,
       # secret TAP_APP_PRIVATE_KEY), limited to that repo's contents. Why an app, not a personal token: nothing
       # expires to renew, and the access is not tied to a person. Skipped when the app is not set up.
       # [Claude Opus 5.5, 2026-12-13]
@@ -358,10 +358,10 @@ jobs:
           client-id: ${{ vars.TAP_APP_CLIENT_ID }}
           private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
           owner: Git-North
-          repositories: homebrew-tap
+          repositories: homebrew-lavabo
           permission-contents: write
 
-      # Sets the cask in Git-North/homebrew-tap, the one tap for all of Git-North's projects, to this build with the
+      # Sets the cask in Git-North/homebrew-lavabo, the one tap for all of Git-North's projects, to this build with the
       # tap's own bin/update-cask. Without the app's token the release still stands and the step only warns, so
       # a missing app never blocks a build. [Claude Opus 5.5, 2026-12-13]
       - name: Update the Homebrew tap
@@ -377,7 +377,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$TAP_TOKEN" ]; then
-            echo "::warning::the tap GitHub App is not set up (TAP_APP_CLIENT_ID, TAP_APP_PRIVATE_KEY), so git-north/tap still has the previous Millennium build"
+            echo "::warning::the tap GitHub App is not set up (TAP_APP_CLIENT_ID, TAP_APP_PRIVATE_KEY), so git-north/lavabo still has the previous Millennium build"
             exit 0
           fi
           sha=$(awk '{print $1}' "${RUNNER_TEMP}/dist/${NAME}.tar.gz.sha256")
@@ -389,8 +389,8 @@ jobs:
             echo "::warning::${GITHUB_SHA} is no longer the head of ${DEFAULT_BRANCH} (${head}), so the tap is left alone"
             exit 0
           fi
-          tap="${RUNNER_TEMP}/homebrew-tap"
+          tap="${RUNNER_TEMP}/homebrew-lavabo"
           rm -rf "$tap"
           trap 'rm -rf "$tap"' EXIT
-          git clone -q --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/Git-North/homebrew-tap.git" "$tap"
+          git clone -q --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/Git-North/homebrew-lavabo.git" "$tap"
           "$tap/bin/update-cask" millennium "$VERSION" "$sha"

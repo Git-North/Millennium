@@ -54,12 +54,12 @@ used on Apple Silicon macOS with Steam's publicbeta and Proton-ish.
   runs `scripts/macos/lbk/build.sh` + `bundle.sh` and republishes the release `latest-build` (assets include the
   stable name `millennium-darwin-arm64.tar.gz`). It takes about 4-6 min. **A push to lbk-macos therefore changes what
   users get.** Check `gh run list --repo Git-North/Millennium --branch lbk-macos` afterwards.
-- **Homebrew**: the cask lives in `Git-North/homebrew-tap` (`Casks/millennium.rb`), the one tap for all Git-North
+- **Homebrew**: the cask lives in `Git-North/homebrew-lavabo` (`Casks/millennium.rb`), the one tap for all Git-North
   projects; this repo is no longer a tap. The last step of `extra-inject-bundle.yml` runs the tap's `bin/update-cask`
   with this build's version and sha256, so the cask is versioned and plain `brew upgrade` sees new builds. It needs
   a token from the tap's GitHub App: repo variable `TAP_APP_CLIENT_ID` and secret `TAP_APP_PRIVATE_KEY` (the app has
-  Contents read/write and is installed on homebrew-tap only); without them the step only warns.
-  Users run `brew tap git-north/tap`, `brew trust git-north/tap`, `brew install --cask git-north/tap/millennium`.
+  Contents read/write and is installed on homebrew-lavabo only); without them the step only warns.
+  Users run `brew tap git-north/lavabo`, `brew trust git-north/lavabo`, `brew install --cask git-north/lavabo/millennium`.
   Uninstall keeps plugins/config, and `--zap` removes `~/Library/Application Support/Millennium`. Lint cask changes in
   the tap with `brew style --cask` and `brew audit --cask --strict`.
 
