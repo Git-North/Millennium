@@ -1,3 +1,4 @@
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <libgen.h>
 #include <libproc.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <string>
 
 typedef int (*millennium_entry_t)(void);
@@ -41,6 +43,32 @@ static void relaunch_cef_browser()
             return;
         }
     }
+}
+
+// Runs StopMillennium once, from whichever exit path gets here first.
+static void stop_runtime()
+{
+    static std::atomic<bool> stopped{ false };
+    if (!g_millennium_handle || stopped.exchange(true)) return;
+    if (auto stop = (millennium_entry_t)dlsym(g_millennium_handle, "StopMillennium")) stop();
+}
+
+// exit() runs the main thread's thread_local destructors before any atexit
+// handler or static destructor. bootstrap_cleanup alone is too late: this image
+// is dlopen'd into a running steam_osx, so every handler registered after the
+// load runs first, including OpenSSL's cleanup and the function-local statics
+// the runtime creates while running. The runtime's threads still use those, and
+// its teardown frees and logs through them. An exit() interposer would not help
+// either, since dyld does not rebind images that were bound before this one.
+struct exit_guard
+{
+    ~exit_guard() { stop_runtime(); }
+};
+
+static void arm_exit_guard(void*)
+{
+    static thread_local exit_guard guard;
+    (void)&guard;
 }
 
 __attribute__((constructor)) static void bootstrap_init()
@@ -99,13 +127,17 @@ __attribute__((constructor)) static void bootstrap_init()
         return;
     }
 
+    // The guard must belong to the main thread, which is the one that calls exit().
+    dispatch_async_f(dispatch_get_main_queue(), nullptr, arm_exit_guard);
+
     relaunch_cef_browser();
 }
 
 __attribute__((destructor)) static void bootstrap_cleanup()
 {
     if (!g_millennium_handle) return;
-    if (auto stop = (millennium_entry_t)dlsym(g_millennium_handle, "StopMillennium")) stop();
+    // Already done by the exit guard when the main thread called exit().
+    stop_runtime();
     dlclose(g_millennium_handle);
     g_millennium_handle = nullptr;
 }
