@@ -55,6 +55,16 @@ inserts="$inserts:$payload/libmillennium_hhx64.dylib"
 reply=$(DYLD_INSERT_LIBRARIES="$inserts" "$steam" "$cur/libmillennium_bootstrap.dylib" "$helper" <<< "")
 test "$reply" = "$(printf '%s\n' "$hook:$inserts" "$inserts" "$hhx64")"
 
+# A library dyld inserted at launch that then removed itself from the variable
+# goes back in after the hook, so restarted children load it again. Its own
+# constructor empties the variable again in the Helper, hence "<unset>" there.
+"${cc[@]}" -dynamiclib -x c -o "$work/self_removing.dylib" - <<'EOF'
+#include <stdlib.h>
+__attribute__((constructor)) static void leave(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+EOF
+reply=$(DYLD_INSERT_LIBRARIES="$work/self_removing.dylib" "$steam" "$cur/libmillennium_bootstrap.dylib" "$helper" <<< "")
+test "$reply" = "$(printf '%s\n' "$hook:$work/self_removing.dylib" "<unset>" "$hhx64")"
+
 mkfifo "$work/requests" "$work/replies"
 exec 3<>"$work/requests" 4<>"$work/replies"
 "$steam" "$cur/libmillennium_bootstrap.dylib" "$helper" <&3 >&4 &
