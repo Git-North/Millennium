@@ -36,6 +36,7 @@
 #include <cerrno>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -538,6 +539,14 @@ void PluginProcess::detect_child_exit()
 #endif
 }
 
+#if !defined(_WIN32) && !defined(__linux__)
+/* macOS has no SOCK_CLOEXEC or accept4, so a new descriptor is inheritable until fcntl marks it.
+   Plugin backends start on several threads at once; holding this lock from socket()/accept() to fcntl()
+   and across fork() keeps one plugin host from inheriting another plugin's IPC socket, which would
+   keep that socket open after its own host died and hide the crash. */
+static std::mutex s_inheritable_fd_mutex;
+#endif
+
 std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_name, const std::string& exe_path, const std::string& socket_path, const nlohmann::json& init_params,
                                                     PluginProcess::request_handler handler)
 {
@@ -551,14 +560,16 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (server_fd < 0) {
 #else
+    std::unique_lock<std::mutex> fd_lock(s_inheritable_fd_mutex);
     plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM, 0));
     if (server_fd < 0) {
 #endif
         LOG_ERROR("[spawn] socket() failed for plugin '{}'", plugin_name);
         return nullptr;
     }
-#if defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__linux__)
     ::fcntl(server_fd, F_SETFD, FD_CLOEXEC);
+    fd_lock.unlock();
 #endif
 
     sockaddr_un addr{};
@@ -629,6 +640,9 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     }
 #else
     {
+#if !defined(_WIN32) && !defined(__linux__)
+        std::lock_guard<std::mutex> fork_lock(s_inheritable_fd_mutex);
+#endif
         child_pid = ::fork();
         if (child_pid < 0) {
             LOG_ERROR("[spawn] fork() failed for plugin '{}'", plugin_name);
@@ -681,8 +695,10 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
 #elif defined(_WIN32)
     plugin_ipc::socket_fd client_fd = static_cast<plugin_ipc::socket_fd>(::accept(server_fd, nullptr, nullptr));
 #else
-plugin_ipc::socket_fd client_fd = static_cast<plugin_ipc::socket_fd>(::accept(server_fd, nullptr, nullptr));
-if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    std::unique_lock<std::mutex> accept_lock(s_inheritable_fd_mutex);
+    plugin_ipc::socket_fd client_fd = static_cast<plugin_ipc::socket_fd>(::accept(server_fd, nullptr, nullptr));
+    if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    accept_lock.unlock();
 #endif
     plugin_ipc::close_fd(server_fd);
 
@@ -732,9 +748,14 @@ if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
         return nullptr;
     }
 
-    if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
-        LOG_ERROR("[spawn] init response timed out for plugin '{}'", plugin_name);
-        return nullptr;
+    /* the child answers init once the plugin's on_load has returned; name a slow one
+       early, since plugins that depend on it wait for it */
+    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        logger.warn("Plugin '{}' is still in on_load after 5 s", plugin_name);
+        if (future.wait_for(std::chrono::seconds(25)) != std::future_status::ready) {
+            LOG_ERROR("[spawn] init response timed out for plugin '{}'", plugin_name);
+            return nullptr;
+        }
     }
 
     try {

@@ -339,6 +339,16 @@ static std::vector<std::string> find_unmet_specs(const std::vector<std::string>&
     return unmet;
 }
 
+std::vector<std::string> plugin_manager::get_required_specs(const plugin_t& plugin)
+{
+    return read_dependency_field(plugin, "requires");
+}
+
+std::vector<std::string> plugin_manager::get_ordering_specs(const plugin_t& plugin)
+{
+    return read_dependency_field(plugin, "dependencies");
+}
+
 /**
  * @brief Sort a plugin list in place so dependencies come before their dependents.
  *
