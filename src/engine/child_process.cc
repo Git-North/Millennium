@@ -138,15 +138,9 @@ PluginProcess::~PluginProcess()
     }
 
     /* Close the socket only once the reader is done with it: a backend starting at the same time can get the
-       same descriptor number, and the reader would take its messages. Windows closes first, because it is
-       not certain there that shutdown() alone wakes a blocked recv(). */
-#ifdef _WIN32
-    if (m_client_fd != plugin_ipc::INVALID_FD) plugin_ipc::close_fd(m_client_fd);
-    if (m_reader_thread.joinable()) m_reader_thread.join();
-#else
+       same descriptor number, and the reader would take its messages. shutdown() has woken the reader. */
     if (m_reader_thread.joinable()) m_reader_thread.join();
     if (m_client_fd != plugin_ipc::INVALID_FD) plugin_ipc::close_fd(m_client_fd);
-#endif
     m_client_fd = plugin_ipc::INVALID_FD;
 
     /* clean up the socket file so we don't leak temp entries */
