@@ -1,6 +1,7 @@
 set(TEST_SOURCES
   ffi_recorder_test.cc
   test_encoding.cc
+  test_crash_timestamp.cc
   test_target_url.cc
   test_sdk_ready.cc
   plugin_deps_test.cc
@@ -47,7 +48,7 @@ if(APPLE AND MILLENNIUM_BUILD_MAIN)
   set_tests_properties(millennium_cdp_tests PROPERTIES TIMEOUT 15)
 endif()
 
-if(APPLE AND MILLENNIUM_BUILD_MAIN)
+if(UNIX AND MILLENNIUM_BUILD_MAIN)
   add_executable(millennium_plugin_loading_tests test_plugin_loading.cc)
   target_compile_features(millennium_plugin_loading_tests PRIVATE cxx_std_23)
   target_include_directories(millennium_plugin_loading_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/include)

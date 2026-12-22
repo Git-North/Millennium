@@ -5,6 +5,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <spawn.h>
 #include <stdexcept>
@@ -81,6 +82,7 @@ static int run_host(const std::string& socket_path)
     action.sa_handler = ignore_signal;
     action.sa_flags = SA_RESTART; // as the real host installs it for its parent-death signal
     sigaction(SIGHUP, &action, nullptr);
+    signal(SIGUSR2, [](int) { _exit(1); });
 
     const bool exit_early = socket_path.find("exit-early") != std::string::npos;
     if (socket_path.find("connect-late") != std::string::npos) std::this_thread::sleep_for(600ms);
@@ -174,6 +176,40 @@ static void run_exit_early(const std::string& executable)
     }
 }
 
+// The crash dialog reads exit_code as a signal only when signaled is set, so both must match how the host ended.
+static void run_crash_status(const std::string& executable)
+{
+    std::mutex mutex;
+    std::vector<mep::crash_event> crashes;
+    const int listener = mep::crash_event_bus::instance().add_listener([&](const mep::crash_event& event)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        crashes.push_back(event);
+    });
+    const auto crash_after = [&](const std::string& name, const std::function<void(pid_t)>& end) -> mep::crash_event
+    {
+        const auto process = spawn_plugin_process(name, executable, test_socket_path(), nlohmann::json::object());
+        require(process != nullptr, "Host did not start");
+        end(process->pid());
+        for (int i = 0; i < 100; ++i) {
+            std::this_thread::sleep_for(50ms);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!crashes.empty() && crashes.back().plugin_name == name) return crashes.back();
+        }
+        throw std::runtime_error("A crash was not reported");
+    };
+
+    const auto killed = crash_after("killed", [](pid_t pid) { kill(pid, SIGKILL); });
+    require(killed.signaled && killed.exit_code == SIGKILL, "A killed host was not reported with its signal");
+
+    // SIGUSR2 makes the host exit with status 1, the same number as SIGHUP.
+    const auto exited = crash_after("exited", [](pid_t pid) { kill(pid, SIGUSR2); });
+    require(!exited.signaled && exited.exit_code == 1, "An exit status was reported as a signal");
+
+    mep::crash_event_bus::instance().remove_listener(listener);
+    require(crashes.size() == 2, "A crash was reported more than once");
+}
+
 // Other plugins exiting send SIGCHLD to Steam while this one connects; that must not fail its start.
 static void run_signal_during_connect(const std::string& executable)
 {
@@ -253,7 +289,8 @@ int main(int argc, char** argv)
         require(argc == 2, "Expected a test mode");
         const std::string mode(argv[1]);
         require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "loader-thread-exit" || mode == "cancel" ||
-                    mode == "cancel-before-connect" || mode == "exit-early" || mode == "signal-during-connect",
+                    mode == "cancel-before-connect" || mode == "exit-early" || mode == "signal-during-connect" ||
+                    mode == "crash-status",
                 "Unknown mode");
         const std::string executable = std::filesystem::absolute(argv[0]).string();
         if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
@@ -261,6 +298,7 @@ int main(int argc, char** argv)
         else if (mode == "cancel-before-connect") run_cancel_before_connect(executable);
         else if (mode == "exit-early") run_exit_early(executable);
         else if (mode == "signal-during-connect") run_signal_during_connect(executable);
+        else if (mode == "crash-status") run_crash_status(executable);
         else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
