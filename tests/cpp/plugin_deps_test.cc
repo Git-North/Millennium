@@ -210,6 +210,7 @@ TEST_CASE("semver: satisfies never rejects unparseable input", "[plugin_deps]")
 #include <stdexcept>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -450,6 +451,62 @@ TEST_CASE("load_in_dependency_order: a plugin listed twice is loaded for each en
         plugins, [&](size_t i) { if (plugins[i].name == "dup") ++dup_loads; return true; }, [](size_t, const std::string&) {});
     CHECK(dup_loads.load() == 2);
     for (const auto outcome : outcomes) CHECK(outcome == load_outcome::loaded);
+}
+
+TEST_CASE("load_in_dependency_order: a failed requirement of one cycle member skips only that member and what requires it", "[plugin_deps][parallel]")
+{
+    /* x and y require each other, but only y requires base; needs-x and needs-y sit below the cycle */
+    const std::vector<plugin_deps::load_entry> plugins = {
+        { "x", { "y" }, {} }, { "y", { "x", "base" }, {} }, { "base", {}, {} }, { "needs-x", { "x" }, {} }, { "needs-y", { "y" }, {} },
+    };
+    load_log log;
+    const auto outcomes = run(plugins, log, [](const std::string& name) { return name != "base"; });
+    CHECK(outcomes[0] == load_outcome::loaded);
+    CHECK(outcomes[1] == load_outcome::skipped);
+    CHECK(outcomes[2] == load_outcome::failed);
+    CHECK(outcomes[3] == load_outcome::loaded);
+    CHECK(outcomes[4] == load_outcome::skipped);
+    CHECK(log.skipped == std::map<std::string, std::string>{ { "y", "base" }, { "needs-y", "y" } });
+    CHECK(log.position("end:base") < log.position("start:x"));
+}
+
+TEST_CASE("load_in_dependency_order: a cycle that depends on another cycle loads after it", "[plugin_deps][parallel]")
+{
+    const std::vector<plugin_deps::load_entry> plugins = {
+        { "c", { "d" }, {} }, { "d", { "c" }, { "a" } }, { "a", { "b" }, {} }, { "b", {}, { "a" } },
+    };
+    load_log log;
+    const auto outcomes = run(plugins, log, [](const std::string&) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); return true; });
+    for (const auto outcome : outcomes) CHECK(outcome == load_outcome::loaded);
+    for (const char* name : { "a", "b", "c", "d" }) CHECK(log.calls[name] == 1);
+    CHECK(log.position("end:a") < log.position("start:c"));
+    CHECK(log.position("end:a") < log.position("start:d"));
+}
+
+TEST_CASE("load_in_dependency_order: a dependency listed as required and as ordering-only counts as required", "[plugin_deps][parallel]")
+{
+    const std::vector<plugin_deps::load_entry> plugins = { { "user", { "base@>=1.0" }, { "base" } }, { "base", {}, {} } };
+    load_log log;
+    const auto outcomes = run(plugins, log, [](const std::string& name) { return name != "base"; });
+    CHECK(outcomes[0] == load_outcome::skipped);
+    CHECK(log.calls.count("user") == 0);
+}
+
+TEST_CASE("load_in_dependency_order: once loads start failing, as on a quit, nothing below them starts and the call returns", "[plugin_deps][parallel]")
+{
+    std::vector<plugin_deps::load_entry> plugins = { { "p0", {}, {} } };
+    for (int i = 1; i < 40; ++i) plugins.push_back({ "p" + std::to_string(i), { "p" + std::to_string(i - 1) }, {} });
+    load_log log;
+    std::atomic<bool> quitting{ false };
+    const auto outcomes = run(plugins, log, [&](const std::string& name) {
+        if (name == "p5") quitting = true;
+        return !quitting.load();
+    });
+    CHECK(log.calls.size() == 6);
+    CHECK(outcomes[4] == load_outcome::loaded);
+    CHECK(outcomes[5] == load_outcome::failed);
+    for (size_t i = 6; i < outcomes.size(); ++i) CHECK(outcomes[i] == load_outcome::skipped);
+    CHECK(log.skipped.size() == 34);
 }
 
 /* Random dependency graphs: whatever the shape, every plugin is decided once, never starts before what it
