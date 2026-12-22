@@ -1,33 +1,70 @@
 // Requests through Http:: against a local server that accepts and never answers.
 // They check that shutdown ends a request in flight and that curl's socket is
-// close-on-exec, which libcurl does itself. Each case needs its own process: the shutdown flags stay set.
+// close-on-exec (not on Windows), which libcurl does itself. Each case needs its own process: the shutdown flags stay set.
 #include <catch2/catch_test_macros.hpp>
 #include "millennium/http.h"
 #include "millennium/millennium_lifecycle.h"
-#include <arpa/inet.h>
 #include <chrono>
-#include <fcntl.h>
+#include <cstdint>
 #include <filesystem>
 #include <future>
+#include <string>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <string>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 namespace
 {
+#ifdef _WIN32
+using socket_t = SOCKET;
+constexpr socket_t no_socket = INVALID_SOCKET;
+void close_socket(socket_t s)
+{
+    closesocket(s);
+}
+int wait_readable(socket_t s, int ms)
+{
+    WSAPOLLFD pending{ s, POLLIN, 0 };
+    return WSAPoll(&pending, 1, ms);
+}
+const int winsock_started = []
+{
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data);
+}();
+#else
+using socket_t = int;
+constexpr socket_t no_socket = -1;
+void close_socket(socket_t s)
+{
+    close(s);
+}
+int wait_readable(socket_t s, int ms)
+{
+    pollfd pending{ s, POLLIN, 0 };
+    return poll(&pending, 1, ms);
+}
+#endif
+
 // Listens on a loopback port, accepts one connection and sends nothing back.
 struct silent_server
 {
-    int listener = -1;
-    int accepted = -1;
+    socket_t listener = no_socket;
+    socket_t accepted = no_socket;
     uint16_t port = 0;
 
     silent_server()
     {
         listener = socket(AF_INET, SOCK_STREAM, 0);
-        REQUIRE(listener >= 0);
+        REQUIRE(listener != no_socket);
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -40,8 +77,8 @@ struct silent_server
 
     ~silent_server()
     {
-        if (accepted >= 0) close(accepted);
-        close(listener);
+        if (accepted != no_socket) close_socket(accepted);
+        close_socket(listener);
     }
 
     std::string url() const
@@ -52,15 +89,15 @@ struct silent_server
     // Waits for the client and returns its local port, or 0 on timeout.
     uint16_t accept_client()
     {
-        pollfd pending{ listener, POLLIN, 0 };
-        if (poll(&pending, 1, 5000) != 1) return 0;
+        if (wait_readable(listener, 5000) != 1) return 0;
         sockaddr_in peer{};
         socklen_t length = sizeof(peer);
         accepted = accept(listener, reinterpret_cast<sockaddr*>(&peer), &length);
-        return accepted >= 0 ? ntohs(peer.sin_port) : 0;
+        return accepted != no_socket ? ntohs(peer.sin_port) : 0;
     }
 };
 
+#ifndef _WIN32
 // The descriptor in this process whose local port is `port`, or -1.
 int find_socket_by_local_port(uint16_t port)
 {
@@ -71,6 +108,7 @@ int find_socket_by_local_port(uint16_t port)
     }
     return -1;
 }
+#endif
 } // namespace
 
 TEST_CASE("Http::Get stops waiting once Millennium terminates", "[http][shutdown]")
@@ -86,10 +124,12 @@ TEST_CASE("Http::Get stops waiting once Millennium terminates", "[http][shutdown
     const uint16_t client_port = server.accept_client();
     REQUIRE(client_port != 0);
 
+#ifndef _WIN32
     // libcurl marks its sockets close-on-exec itself; processes Steam spawns must not inherit them.
     const int client = find_socket_by_local_port(client_port);
     REQUIRE(client >= 0);
     REQUIRE((fcntl(client, F_GETFD) & FD_CLOEXEC) != 0);
+#endif
 
     REQUIRE(request.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);
     millennium_lifecycle::get().terminate.notify();
@@ -98,10 +138,22 @@ TEST_CASE("Http::Get stops waiting once Millennium terminates", "[http][shutdown
     REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(10));
 }
 
+TEST_CASE("Http::Post stops waiting once Millennium terminates", "[http][shutdown]")
+{
+    silent_server server;
+    auto request = std::async(std::launch::async, [url = server.url()] { Http::Post(url.c_str(), "body", true); });
+
+    REQUIRE(server.accept_client() != 0);
+    REQUIRE(request.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);
+    millennium_lifecycle::get().terminate.notify();
+    REQUIRE(request.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE_THROWS_AS(request.get(), HttpError);
+}
+
 TEST_CASE("Http::DownloadWithProgress stops once Millennium terminates", "[http][shutdown]")
 {
     silent_server server;
-    const auto target = std::filesystem::temp_directory_path() / ("millennium-http-test-" + std::to_string(getpid()));
+    const auto target = std::filesystem::temp_directory_path() / ("millennium-http-test-" + std::to_string(server.port));
     auto download = std::async(std::launch::async, [url = server.url(), target]
     {
         // A known size skips the HEAD request, so the one connection is the download.
