@@ -13,6 +13,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
+#include <pthread.h>
+#include <vector>
+#include <mutex>
 #include <unistd.h>
 
 extern char** environ;
@@ -79,11 +82,15 @@ static int run_host(const std::string& socket_path)
     action.sa_flags = SA_RESTART; // as the real host installs it for its parent-death signal
     sigaction(SIGHUP, &action, nullptr);
 
+    const bool exit_early = socket_path.find("exit-early") != std::string::npos;
+    if (socket_path.find("connect-late") != std::string::npos) std::this_thread::sleep_for(600ms);
+
     const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     socket_path.copy(address.sun_path, sizeof(address.sun_path) - 1);
     if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return 2;
+    if (exit_early) return 7;
 
     for (;;) {
         pollfd poll_fd{fd, POLLIN, 0};
@@ -96,9 +103,9 @@ static int run_host(const std::string& socket_path)
     }
 }
 
-static std::string test_socket_path()
+static std::string test_socket_path(const std::string& behaviour = "")
 {
-    return "/tmp/millennium-child-test-" + std::to_string(getpid()) + ".sock";
+    return "/tmp/millennium-child-test-" + std::to_string(getpid()) + behaviour + ".sock";
 }
 
 // Plugin loader threads end once their plugins have loaded. On Linux that sends each host its parent-death
@@ -132,6 +139,62 @@ static void run_cancel(const std::string& executable)
     require(crashes == 0, "A cancelled start was reported as a crash");
 }
 
+// A quit that comes before the host has even connected must end the start as quickly.
+static void run_cancel_before_connect(const std::string& executable)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto process = spawn_plugin_process("cancel-test", executable, test_socket_path("-connect-late"), nlohmann::json::object(), nullptr, [] { return true; });
+    require(process == nullptr, "A cancelled start returned a process");
+    require(std::chrono::steady_clock::now() - start < 500ms, "A cancelled start waited for the host to connect");
+}
+
+// A host that dies right after connecting must be reported once, with its dump folder, and not waited for.
+static void run_exit_early(const std::string& executable)
+{
+    std::mutex mutex;
+    std::vector<mep::crash_event> crashes;
+    const int listener = mep::crash_event_bus::instance().add_listener([&](const mep::crash_event& event)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        crashes.push_back(event);
+    });
+    constexpr size_t rounds = 40;
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < rounds; ++i) {
+        const auto process = spawn_plugin_process("early-" + std::to_string(i), executable, test_socket_path("-exit-early"), {{"crash_dump_dir", "/dumps"}});
+        require(process == nullptr, "A host that exited counts as started");
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    mep::crash_event_bus::instance().remove_listener(listener);
+    require(elapsed < 15s, "The start of a host that exited was waited for");
+    require(crashes.size() == rounds, "Not every early exit was reported once");
+    for (const auto& crash : crashes) {
+        require(crash.crash_dump_dir == "/dumps", "An early exit was reported without its dump folder");
+        require(crash.exit_code == 7 && !crash.signaled, "An early exit was reported with the wrong status");
+    }
+}
+
+// Other plugins exiting send SIGCHLD to Steam while this one connects; that must not fail its start.
+static void run_signal_during_connect(const std::string& executable)
+{
+    struct sigaction action{};
+    action.sa_handler = ignore_signal;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &action, nullptr);
+    const pthread_t starter = pthread_self();
+    std::thread sender([starter]
+    {
+        for (int i = 0; i < 4; ++i) {
+            std::this_thread::sleep_for(100ms);
+            pthread_kill(starter, SIGUSR1);
+        }
+    });
+    const auto process = spawn_plugin_process("signal-test", executable, test_socket_path("-connect-late"), nlohmann::json::object());
+    sender.join();
+    require(process != nullptr, "A signal made the start fail");
+    process->shutdown();
+}
+
 static void run_parent(const std::string& executable, const std::string& mode)
 {
     int sockets[2];
@@ -150,6 +213,7 @@ static void run_parent(const std::string& executable, const std::string& mode)
     require(spawned == 0, "posix_spawn failed");
 
     auto process = std::make_unique<PluginProcess>("shutdown-test", "", child.fd, child.pid);
+    process->start_reader();
     child.fd = -1; // PluginProcess owns this endpoint now.
     process->shutdown();
 
@@ -188,11 +252,15 @@ int main(int argc, char** argv)
     try {
         require(argc == 2, "Expected a test mode");
         const std::string mode(argv[1]);
-        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "loader-thread-exit" || mode == "cancel",
+        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "loader-thread-exit" || mode == "cancel" ||
+                    mode == "cancel-before-connect" || mode == "exit-early" || mode == "signal-during-connect",
                 "Unknown mode");
         const std::string executable = std::filesystem::absolute(argv[0]).string();
         if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
         else if (mode == "cancel") run_cancel(executable);
+        else if (mode == "cancel-before-connect") run_cancel_before_connect(executable);
+        else if (mode == "exit-early") run_exit_early(executable);
+        else if (mode == "signal-during-connect") run_signal_during_connect(executable);
         else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

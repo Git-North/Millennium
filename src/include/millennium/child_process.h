@@ -71,6 +71,8 @@ class PluginProcess
     PluginProcess(const std::string& plugin_name, const std::string& socket_path, plugin_ipc::socket_fd client_fd, pid_type pid, request_handler handler = nullptr);
     ~PluginProcess();
 
+    /** Starts handling what the child sends, and noticing when it exits. Call once, after everything else is set up. */
+    void start_reader();
     nlohmann::json call(const std::string& method, const nlohmann::json& params = nullptr, std::chrono::milliseconds timeout = std::chrono::seconds(30));
     void notify_child(const std::string& method, const nlohmann::json& params = nullptr);
     void set_request_handler(request_handler handler);

@@ -118,6 +118,10 @@ static PluginProcess::process_metrics read_proc_metrics(HANDLE hProcess)
 PluginProcess::PluginProcess(const std::string& plugin_name, const std::string& socket_path, plugin_ipc::socket_fd client_fd, pid_type pid, request_handler handler)
     : m_plugin_name(plugin_name), m_socket_path(socket_path), m_client_fd(client_fd), m_pid(pid), m_request_handler(std::move(handler))
 {
+}
+
+void PluginProcess::start_reader()
+{
     m_reader_thread = std::thread(&PluginProcess::reader_thread_fn, this);
 }
 
@@ -144,9 +148,10 @@ PluginProcess::~PluginProcess()
 
     /* make sure the child is actually gone */
 #ifdef _WIN32
-    if (is_alive()) {
-        TerminateProcess(m_process_handle, 1);
+    if (m_process_handle != INVALID_HANDLE_VALUE) {
+        if (is_alive()) TerminateProcess(m_process_handle, 1);
         CloseHandle(m_process_handle);
+        m_process_handle = INVALID_HANDLE_VALUE;
     }
 #else
     if (m_pid > 0) {
@@ -200,6 +205,8 @@ nlohmann::json PluginProcess::call(const std::string& method, const nlohmann::js
 
     {
         std::lock_guard<std::mutex> lock(m_pending_mutex);
+        /* the reader clears m_running before it fails what is pending, so an entry added after that would never be answered */
+        if (!m_running.load()) throw std::runtime_error("child disconnected: " + m_plugin_name);
         m_pending[id] = entry;
     }
 
@@ -492,7 +499,10 @@ void PluginProcess::detect_child_exit()
 #ifdef _WIN32
     if (m_process_handle == INVALID_HANDLE_VALUE) return;
 
-    WaitForSingleObject(m_process_handle, 3000);
+    if (WaitForSingleObject(m_process_handle, 3000) == WAIT_TIMEOUT) {
+        LOG_ERROR("Plugin '{}' closed IPC socket unexpectedly but process is still alive (pid={})", m_plugin_name, m_pid);
+        return;
+    }
     DWORD exit_code = 0;
     GetExitCodeProcess(m_process_handle, &exit_code);
 
@@ -600,7 +610,7 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     HANDLE hJob = INVALID_HANDLE_VALUE;
     {
         hJob = CreateJobObjectW(nullptr, nullptr);
-        if (hJob != INVALID_HANDLE_VALUE) {
+        if (hJob != nullptr) {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
             jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
@@ -610,6 +620,7 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
             }
         } else {
             LOG_ERROR("[spawn] CreateJobObjectW failed for plugin '{}' (error: {})", plugin_name, GetLastError());
+            hJob = INVALID_HANDLE_VALUE; /* it returns null on failure, unlike the check used below */
         }
 
         std::string cmd = "\"" + exe_path + "\" \"" + socket_path + "\"";
@@ -683,6 +694,8 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
             ready = ::select(0, &fds, nullptr, nullptr, &tv);
 #else
             ready = ::select(static_cast<int>(server_fd) + 1, &fds, nullptr, nullptr, &tv);
+            /* a signal, such as SIGCHLD when another plugin exits, is not a failed connection */
+            if (ready < 0 && errno == EINTR) ready = 0;
 #endif
         }
         if (ready <= 0) {
@@ -743,6 +756,9 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
         std::lock_guard<std::mutex> lock(process->m_pending_mutex);
         process->m_pending[0] = entry;
     }
+
+    /* only now: a child that exits at once needs its handle, its dump folder and the init entry above to be reported */
+    process->start_reader();
 
     /* tell the child who it is and what to load */
     nlohmann::json init_msg = {
