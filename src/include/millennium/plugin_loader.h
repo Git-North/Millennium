@@ -116,6 +116,8 @@ class plugin_loader : public std::enable_shared_from_this<plugin_loader>
 
     /** Starts the backends at launch, so the frontend socket opens without waiting for them. */
     std::thread m_backend_loader;
+    /** Set by shutdown(): on Windows Steam's quit does not set millennium_lifecycle's terminate flag before it. */
+    std::atomic<bool> m_stopping{ false };
     /** Held while backends are being started, so a runtime enable cannot start a plugin the launch batch is starting. */
     std::mutex m_spawn_mutex;
 };

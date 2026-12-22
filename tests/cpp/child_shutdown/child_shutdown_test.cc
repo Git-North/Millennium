@@ -1,4 +1,6 @@
+#include "mep/crash_event_bus.h"
 #include "millennium/child_process.h"
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -8,7 +10,9 @@
 #include <stdexcept>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 extern char** environ;
@@ -64,6 +68,70 @@ static int run_child(const std::string& mode)
     for (;;) pause();
 }
 
+static void ignore_signal(int) {}
+
+// Stands in for the plugin host when spawn_plugin_process() starts this executable with a socket path.
+static int run_host(const std::string& socket_path)
+{
+    alarm(20);
+    struct sigaction action{};
+    action.sa_handler = ignore_signal;
+    action.sa_flags = SA_RESTART; // as the real host installs it for its parent-death signal
+    sigaction(SIGHUP, &action, nullptr);
+
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    socket_path.copy(address.sun_path, sizeof(address.sun_path) - 1);
+    if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return 2;
+
+    for (;;) {
+        pollfd poll_fd{fd, POLLIN, 0};
+        if (plugin_ipc::sys_poll(&poll_fd, 1, -1) < 0) return 3;
+        nlohmann::json request;
+        if (!plugin_ipc::read_msg(fd, request)) return 0;
+        // An on_load that never returns: the init request stays unanswered.
+        if (request["method"] == plugin_ipc::parent_method::INIT && request["params"].value("stuck", false)) continue;
+        plugin_ipc::write_msg(fd, {{"type", plugin_ipc::TYPE_RESPONSE}, {"id", request.at("id")}, {"result", {{"ok", true}}}});
+    }
+}
+
+static std::string test_socket_path()
+{
+    return "/tmp/millennium-child-test-" + std::to_string(getpid()) + ".sock";
+}
+
+// Plugin loader threads end once their plugins have loaded. On Linux that sends each host its parent-death
+// signal, which must not end a host whose Steam is still running.
+static void run_loader_thread_exit(const std::string& executable)
+{
+    std::unique_ptr<PluginProcess> process;
+    std::thread([&] { process = spawn_plugin_process("signal-test", executable, test_socket_path(), nlohmann::json::object()); }).join();
+    require(process != nullptr, "Host did not start");
+    std::this_thread::sleep_for(200ms);
+    // Elsewhere no such signal exists, so send one to check the same handling.
+    kill(process->pid(), SIGHUP);
+    std::this_thread::sleep_for(200ms);
+    require(process->is_connected(), "Host exited after a signal");
+    require(process->call(plugin_ipc::parent_method::GET_METRICS, nullptr, 2s).value("ok", false), "Host stopped answering");
+    process->shutdown();
+}
+
+// Steam must not wait out a plugin that hangs in on_load when it quits, and ending it is not a crash.
+static void run_cancel(const std::string& executable)
+{
+    std::atomic<int> crashes{0};
+    const int listener = mep::crash_event_bus::instance().add_listener([&](mep::crash_event) { ++crashes; });
+    const auto start = std::chrono::steady_clock::now();
+    const auto process = spawn_plugin_process("cancel-test", executable, test_socket_path(), {{"stuck", true}}, nullptr,
+                                              [start] { return std::chrono::steady_clock::now() - start > 500ms; });
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    mep::crash_event_bus::instance().remove_listener(listener);
+    require(process == nullptr, "A cancelled start returned a process");
+    require(elapsed < 4s, "A cancelled start kept waiting");
+    require(crashes == 0, "A cancelled start was reported as a crash");
+}
+
 static void run_parent(const std::string& executable, const std::string& mode)
 {
     int sockets[2];
@@ -116,11 +184,16 @@ int main(int argc, char** argv)
     const rlimit no_core{0, 0};
     setrlimit(RLIMIT_CORE, &no_core);
     if (argc == 3 && std::string(argv[1]) == "--child") return run_child(argv[2]);
+    if (argc == 2 && std::string(argv[1]).ends_with(".sock")) return run_host(argv[1]);
     try {
         require(argc == 2, "Expected a test mode");
         const std::string mode(argv[1]);
-        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn", "Unknown mode");
-        run_parent(std::filesystem::absolute(argv[0]).string(), mode);
+        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "loader-thread-exit" || mode == "cancel",
+                "Unknown mode");
+        const std::string executable = std::filesystem::absolute(argv[0]).string();
+        if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
+        else if (mode == "cancel") run_cancel(executable);
+        else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

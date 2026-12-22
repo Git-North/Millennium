@@ -548,8 +548,12 @@ static std::mutex s_inheritable_fd_mutex;
 #endif
 
 std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_name, const std::string& exe_path, const std::string& socket_path, const nlohmann::json& init_params,
-                                                    PluginProcess::request_handler handler)
+                                                    PluginProcess::request_handler handler, const std::function<bool()>& cancelled)
 {
+    /* how often the waits below look at `cancelled` */
+    static constexpr auto poll_step = std::chrono::milliseconds(250);
+    const auto is_cancelled = [&cancelled] { return cancelled && cancelled(); };
+
     /* set up a listening socket for the child to connect back to */
     ::unlink(socket_path.c_str());
 
@@ -667,17 +671,22 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
        SO_RCVTIMEO on a listening socket is inherited by accepted sockets on Windows,
        which would silently timeout all recv() calls on the IPC channel) */
     {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(server_fd, &fds);
-        struct timeval tv = { 10, 0 };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        int ready = 0;
+        while (ready == 0 && !is_cancelled() && std::chrono::steady_clock::now() < deadline) {
+            /* select() may change both, so set them up again for every step */
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(server_fd, &fds);
+            struct timeval tv = { 0, static_cast<decltype(timeval::tv_usec)>(std::chrono::microseconds(poll_step).count()) };
 #ifdef _WIN32
-        int ready = ::select(0, &fds, nullptr, nullptr, &tv);
+            ready = ::select(0, &fds, nullptr, nullptr, &tv);
 #else
-        int ready = ::select(static_cast<int>(server_fd) + 1, &fds, nullptr, nullptr, &tv);
+            ready = ::select(static_cast<int>(server_fd) + 1, &fds, nullptr, nullptr, &tv);
 #endif
+        }
         if (ready <= 0) {
-            LOG_ERROR("[spawn] accept() timed out waiting for plugin '{}' to connect", plugin_name);
+            if (!is_cancelled()) LOG_ERROR("[spawn] accept() timed out waiting for plugin '{}' to connect", plugin_name);
             plugin_ipc::close_fd(server_fd);
 #ifdef _WIN32
             TerminateProcess(hProcess, 1);
@@ -750,11 +759,22 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
 
     /* the child answers init once the plugin's on_load has returned; name a slow one
        early, since plugins that depend on it wait for it */
-    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        logger.warn("Plugin '{}' is still in on_load after 5 s", plugin_name);
-        if (future.wait_for(std::chrono::seconds(25)) != std::future_status::ready) {
+    const auto init_sent = std::chrono::steady_clock::now();
+    bool warned = false;
+    while (future.wait_for(poll_step) != std::future_status::ready) {
+        if (is_cancelled()) {
+            /* we end the child on purpose, so its exit must not be reported as a crash */
+            process->m_shutdown_initiated.store(true, std::memory_order_release);
+            return nullptr;
+        }
+        const auto waited = std::chrono::steady_clock::now() - init_sent;
+        if (waited >= std::chrono::seconds(30)) {
             LOG_ERROR("[spawn] init response timed out for plugin '{}'", plugin_name);
             return nullptr;
+        }
+        if (!warned && waited >= std::chrono::seconds(5)) {
+            logger.warn("Plugin '{}' is still in on_load after 5 s", plugin_name);
+            warned = true;
         }
     }
 

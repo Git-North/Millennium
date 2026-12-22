@@ -76,6 +76,11 @@ class PluginProcess
     void set_request_handler(request_handler handler);
     void shutdown();
     bool is_alive() const;
+    /** Whether the child's IPC socket is still open. Unlike is_alive() this never reaps the child, so its exit status stays available. */
+    bool is_connected() const
+    {
+        return m_running.load();
+    }
     pid_type pid() const
     {
         return m_pid;
@@ -95,7 +100,8 @@ class PluginProcess
     process_metrics get_metrics();
 
     friend std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_name, const std::string& exe_path, const std::string& socket_path,
-                                                               const nlohmann::json& init_params, PluginProcess::request_handler handler);
+                                                               const nlohmann::json& init_params, PluginProcess::request_handler handler,
+                                                               const std::function<bool()>& cancelled);
 
   private:
     void reader_thread_fn();
@@ -142,6 +148,9 @@ class PluginProcess
 #endif
 };
 
-/** Fork off a plugin child process and return a connected PluginProcess, or nullptr if something went wrong. */
+/**
+ * Fork off a plugin child process and return a connected PluginProcess, or nullptr if something went wrong.
+ * `cancelled` is polled while waiting for the child; once it returns true the child is ended and nullptr returned.
+ */
 std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_name, const std::string& exe_path, const std::string& socket_path, const nlohmann::json& init_params,
-                                                    PluginProcess::request_handler handler = nullptr);
+                                                    PluginProcess::request_handler handler = nullptr, const std::function<bool()>& cancelled = {});

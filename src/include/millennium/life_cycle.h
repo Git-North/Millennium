@@ -76,6 +76,9 @@ class backend_event_dispatcher
     void backend_unloaded_event_hdlr(plugin_t plugin, bool isShuttingDown);
     void reset();
 
+    /** @brief Drops what the plugin reported last time, so a new start waits for its own report. */
+    void forget_report(const std::string& plugin_name);
+
     /**
      * @brief Waits until the plugin has reported in (ready or failed), or the deadline passes.
      * @return The reported event, or nothing on timeout.

@@ -33,6 +33,7 @@
 #include "millennium/plugin_manager.h"
 #include "millennium/child_process.h"
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -45,7 +46,10 @@ class backend_manager
 
     void shutdown();
 
-    bool spawn_plugin(plugin_manager::plugin_t& plugin);
+    /** Starts the plugin's backend and waits until its on_load has returned. Gives up early once `cancelled` returns true. */
+    bool spawn_plugin(plugin_manager::plugin_t& plugin, const std::function<bool()>& cancelled = {});
+    /** Whether the plugin's backend is still connected; false once it has exited. */
+    bool is_backend_connected(const std::string& plugin_name);
     bool destroy_plugin(const std::string& pluginName, bool isShuttingDown = false);
 
     /** stop all plugin child processes. */

@@ -250,6 +250,15 @@ void backend_event_dispatcher::on_all_backends_ready(event_cb callback)
     this->update();
 }
 
+void backend_event_dispatcher::forget_report(const std::string& plugin_name)
+{
+    std::lock_guard<std::mutex> lock(emittedMutex);
+    std::erase_if(emittedPlugins, [&](const plugin_t& p)
+    {
+        return p.pluginName == plugin_name;
+    });
+}
+
 std::optional<backend_event_dispatcher::backend_ready_event> backend_event_dispatcher::wait_for_report(const std::string& plugin_name,
                                                                                                    std::chrono::steady_clock::time_point deadline)
 {

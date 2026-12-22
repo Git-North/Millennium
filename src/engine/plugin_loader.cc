@@ -61,6 +61,8 @@
 #include "head/entry_point.h"
 
 #include <curl/curl.h>
+#include <algorithm>
+#include <chrono>
 #include <format>
 
 namespace
@@ -79,8 +81,6 @@ template <typename Range> std::string join_strings(const Range& items, std::stri
 } // namespace
 
 #ifdef __linux__
-#include <algorithm>
-#include <chrono>
 #include <mutex>
 #include <condition_variable>
 extern std::mutex g_cdp_pipe_mutex;
@@ -106,7 +106,8 @@ plugin_loader::~plugin_loader()
 
 void plugin_loader::shutdown()
 {
-    /* the launch batch stops starting plugins once terminate is set; let it finish before the backends go */
+    /* the launch batch stops starting plugins once this is set; let it finish before the backends go */
+    m_stopping.store(true);
     if (m_backend_loader.joinable()) m_backend_loader.join();
 
     if (m_crash_listener_id >= 0) {
@@ -1150,7 +1151,7 @@ void plugin_loader::spawn_backends(std::vector<plugin_manager::plugin_t> plugins
 {
     if (plugins.empty()) return;
     std::lock_guard<std::mutex> spawn_lock(m_spawn_mutex);
-    const auto terminating = [] { return millennium_lifecycle::get().terminate.flag.load(); };
+    const auto terminating = [this] { return m_stopping.load() || millennium_lifecycle::get().terminate.flag.load(); };
 
     /** How long a plugin may take, after its on_load returned, to call millennium.ready().
         Steam's UI waits until every plugin has reported, so one that never does must not hold it up. */
@@ -1173,19 +1174,30 @@ void plugin_loader::spawn_backends(std::vector<plugin_manager::plugin_t> plugins
         auto& plugin = plugins[i];
         if (terminating()) return false; /* Steam is quitting: start nothing more */
         const auto begin = clock::now();
-        if (!m_backend_manager->spawn_plugin(plugin)) return false; /* already reported as failed */
+        m_backend_event_dispatcher->forget_report(plugin.plugin_name);
+        const bool spawned = m_backend_manager->spawn_plugin(plugin, terminating);
+        took[i] = clock::now() - begin;
+        if (!spawned) return false; /* already reported as failed */
 
-        /* wait in short steps, so a quit does not have to sit out the whole timeout */
+        /* wait in short steps, so neither a quit nor a backend that exits has to sit out the whole timeout */
         const auto deadline = clock::now() + ready_timeout;
         std::optional<backend_event_dispatcher::backend_ready_event> event;
-        while (!event && clock::now() < deadline && !terminating()) {
-            event = m_backend_event_dispatcher->wait_for_report(plugin.plugin_name, std::min(deadline, clock::now() + std::chrono::milliseconds(250)));
+        bool connected = true;
+        while (!event && connected && clock::now() < deadline && !terminating()) {
+            /* look at the connection first: a report sent before the backend exited is then still found */
+            connected = m_backend_manager->is_backend_connected(plugin.plugin_name);
+            event = m_backend_event_dispatcher->wait_for_report(plugin.plugin_name,
+                                                                connected ? std::min(deadline, clock::now() + std::chrono::milliseconds(250)) : clock::now());
         }
         took[i] = clock::now() - begin;
         if (!event && terminating()) return false;
         if (!event) {
-            logger.warn("'{}' did not call millennium.ready() within {} s of loading; not waiting for it any longer", plugin.plugin_name,
-                        std::chrono::duration_cast<std::chrono::seconds>(ready_timeout).count());
+            if (connected) {
+                logger.warn("'{}' did not call millennium.ready() within {} s of loading; not waiting for it any longer", plugin.plugin_name,
+                            std::chrono::duration_cast<std::chrono::seconds>(ready_timeout).count());
+            } else {
+                logger.warn("'{}' exited before it called millennium.ready()", plugin.plugin_name);
+            }
             m_backend_event_dispatcher->backend_loaded_event_hdlr({ plugin.plugin_name, backend_event_dispatcher::backend_ready_event::BACKEND_LOAD_FAILED });
             return false;
         }
