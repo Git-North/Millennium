@@ -42,6 +42,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -202,9 +203,15 @@ inline int sys_poll(WSAPOLLFD* fds, ULONG n, int ms)
 }
 #else
 using poll_fd_t = struct pollfd;
+/** Retries when a signal interrupts it: SA_RESTART never covers poll(), and on Linux the plugin host gets
+ *  its parent-death signal (SIGHUP) whenever the Steam thread that forked it exits, with Steam still running. */
 inline int sys_poll(struct pollfd* fds, nfds_t n, int ms)
 {
-    return ::poll(fds, n, ms);
+    int ready;
+    do {
+        ready = ::poll(fds, n, ms);
+    } while (ready < 0 && errno == EINTR);
+    return ready;
 }
 #endif
 
