@@ -1173,6 +1173,8 @@ void plugin_loader::spawn_backends(std::vector<plugin_manager::plugin_t> plugins
     {
         auto& plugin = plugins[i];
         if (terminating()) return false; /* Steam is quitting: start nothing more */
+        /* a plugin enabled while the launch batch was still running may have been started by it since */
+        if (m_backend_manager->is_backend_connected(plugin.plugin_name)) return true;
         const auto begin = clock::now();
         m_backend_event_dispatcher->forget_report(plugin.plugin_name);
         const bool spawned = m_backend_manager->spawn_plugin(plugin, terminating);
