@@ -51,7 +51,10 @@ if(APPLE AND MILLENNIUM_BUILD_MAIN)
   add_executable(millennium_plugin_loading_tests test_plugin_loading.cc)
   target_compile_features(millennium_plugin_loading_tests PRIVATE cxx_std_23)
   target_include_directories(millennium_plugin_loading_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
+  target_compile_definitions(millennium_plugin_loading_tests PRIVATE GIT_COMMIT_HASH="test") # logger.h needs it
   target_link_libraries(millennium_plugin_loading_tests PRIVATE Millennium Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
+  # One of the tests starts a plugin in the real host.
+  add_dependencies(millennium_plugin_loading_tests ${MILLENNIUM_RTB_NAME})
   add_test(NAME millennium_plugin_loading_tests COMMAND millennium_plugin_loading_tests)
   # Keeps the tests away from the user's own plugins and config.
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugin_loading_home")

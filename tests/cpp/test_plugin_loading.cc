@@ -2,11 +2,19 @@
 
 #include "head/webkit.h"
 #include "millennium/http_hooks.h"
+#include "millennium/config.h"
+#include "millennium/environment.h"
 #include "millennium/life_cycle.h"
+#include "millennium/millennium_updater.h"
+#include "millennium/plugin_loader.h"
 #include "millennium/plugin_manager.h"
 
 #include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -60,4 +68,58 @@ TEST_CASE("a forgotten plugin report is waited for again", "[plugin_loading]")
 
     dispatcher.backend_loaded_event_hdlr({ "again", dispatcher_t::backend_ready_event::BACKEND_LOAD_SUCCESS });
     CHECK(dispatcher.wait_for_report("again", now()) == dispatcher_t::backend_ready_event::BACKEND_LOAD_SUCCESS);
+}
+
+// Runs the real loader and plugin host on a plugin whose on_load is slow. Enabling it meanwhile must not start
+// a second process, which would replace the first one and lose its state.
+TEST_CASE("a plugin enabled while the launch batch is starting it is started once", "[plugin_loading]")
+{
+    namespace fs = std::filesystem;
+    const fs::path home = fs::path(platform::environment::get("HOME")) / "enabled-during-launch";
+    fs::remove_all(home);
+    for (const auto& [name, folder] : { std::pair{ "MILLENNIUM__CONFIG_PATH", "config" }, { "MILLENNIUM__PLUGINS_PATH", "plugins" }, { "MILLENNIUM__LOGS_PATH", "logs" } }) {
+        fs::create_directories(home / folder);
+        platform::environment::set(name, (home / folder).string());
+    }
+
+    const fs::path plugin = home / "plugins" / "slow", starts = home / "starts";
+    fs::create_directories(plugin / "backend");
+    std::ofstream(plugin / "plugin.json") << R"({ "name": "slow", "description": "", "common_name": "slow", "backendType": "lua" })";
+    std::ofstream(plugin / "backend" / "main.lua") << std::format(R"(
+local millennium = require("millennium")
+local utils = require("utils")
+return {{
+    on_load = function()
+        local file = assert(io.open("{}", "a"))
+        file:write("started\n")
+        file:close()
+        utils.sleep(1000)
+        millennium.ready()
+    end,
+}}
+)", starts.string());
+    // No update check, so the test needs no network.
+    std::ofstream(home / "config" / "config.json") << R"({ "general": { "checkForPluginAndThemeUpdates": false }, "plugins": { "enabledPlugins": ["slow"] } })";
+
+    const auto start_count = [&]
+    {
+        std::ifstream file(starts);
+        size_t count = 0;
+        for (std::string line; std::getline(file, line);) ++count;
+        return count;
+    };
+
+    auto loader = std::make_shared<plugin_loader>(std::make_shared<plugin_manager>(), std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (start_count() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(start_count() == 1);
+    REQUIRE_FALSE(loader->get_backend_manager()->is_any_backend_running("slow")); // still in on_load
+
+    loader->set_plugin_enable("slow", true, false); // returns once the plugin has settled
+    CHECK(loader->get_backend_manager()->is_any_backend_running("slow"));
+    CHECK(start_count() == 1);
+
+    loader->shutdown();
 }
