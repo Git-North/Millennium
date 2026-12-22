@@ -2,7 +2,8 @@
 
 #include "head/webkit.h"
 #include "millennium/http_hooks.h"
-#include "millennium/config.h"
+#include "head/entry_point.h"
+#include "mep/crash_event_bus.h"
 #include "millennium/environment.h"
 #include "millennium/life_cycle.h"
 #include "millennium/millennium_updater.h"
@@ -70,22 +71,38 @@ TEST_CASE("a forgotten plugin report is waited for again", "[plugin_loading]")
     CHECK(dispatcher.wait_for_report("again", now()) == dispatcher_t::backend_ready_event::BACKEND_LOAD_SUCCESS);
 }
 
+// Millennium's folders for the loader tests, made on first use and shared by them, as the config is read only once.
+static const std::filesystem::path& test_home()
+{
+    static const auto home = []
+    {
+        auto path = std::filesystem::path(platform::environment::get("HOME")) / "loader-tests";
+        std::filesystem::remove_all(path);
+        for (const auto& [name, folder] : { std::pair{ "MILLENNIUM__CONFIG_PATH", "config" }, { "MILLENNIUM__PLUGINS_PATH", "plugins" }, { "MILLENNIUM__LOGS_PATH", "logs" } }) {
+            std::filesystem::create_directories(path / folder);
+            platform::environment::set(name, (path / folder).string());
+        }
+        // No update check, so the tests need no network.
+        std::ofstream(path / "config" / "config.json") << R"({ "general": { "checkForPluginAndThemeUpdates": false } })";
+        return path;
+    }();
+    return home;
+}
+
+static void write_plugin(const std::string& name, const std::string& main_lua)
+{
+    const auto folder = test_home() / "plugins" / name;
+    std::filesystem::create_directories(folder / "backend");
+    std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua" }})", name);
+    std::ofstream(folder / "backend" / "main.lua") << main_lua;
+}
+
 // Runs the real loader and plugin host on a plugin whose on_load is slow. Enabling it meanwhile must not start
 // a second process, which would replace the first one and lose its state.
 TEST_CASE("a plugin enabled while the launch batch is starting it is started once", "[plugin_loading]")
 {
-    namespace fs = std::filesystem;
-    const fs::path home = fs::path(platform::environment::get("HOME")) / "enabled-during-launch";
-    fs::remove_all(home);
-    for (const auto& [name, folder] : { std::pair{ "MILLENNIUM__CONFIG_PATH", "config" }, { "MILLENNIUM__PLUGINS_PATH", "plugins" }, { "MILLENNIUM__LOGS_PATH", "logs" } }) {
-        fs::create_directories(home / folder);
-        platform::environment::set(name, (home / folder).string());
-    }
-
-    const fs::path plugin = home / "plugins" / "slow", starts = home / "starts";
-    fs::create_directories(plugin / "backend");
-    std::ofstream(plugin / "plugin.json") << R"({ "name": "slow", "description": "", "common_name": "slow", "backendType": "lua" })";
-    std::ofstream(plugin / "backend" / "main.lua") << std::format(R"(
+    const auto starts = test_home() / "starts";
+    write_plugin("slow", std::format(R"(
 local millennium = require("millennium")
 local utils = require("utils")
 return {{
@@ -97,9 +114,9 @@ return {{
         millennium.ready()
     end,
 }}
-)", starts.string());
-    // No update check, so the test needs no network.
-    std::ofstream(home / "config" / "config.json") << R"({ "general": { "checkForPluginAndThemeUpdates": false }, "plugins": { "enabledPlugins": ["slow"] } })";
+)", starts.string()));
+    auto plugins = std::make_shared<plugin_manager>();
+    plugins->set_plugin_enabled("slow", true);
 
     const auto start_count = [&]
     {
@@ -109,7 +126,7 @@ return {{
         return count;
     };
 
-    auto loader = std::make_shared<plugin_loader>(std::make_shared<plugin_manager>(), std::make_shared<millennium_updater>());
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
     loader->start_plugin_backends();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -121,5 +138,40 @@ return {{
     CHECK(loader->get_backend_manager()->is_any_backend_running("slow"));
     CHECK(start_count() == 1);
 
+    loader->shutdown();
+    plugins->set_plugin_enabled("slow", false);
+}
+
+// The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.
+TEST_CASE("the frontend is told whether a crash was a signal", "[plugin_loading]")
+{
+    write_plugin("killed", "return {}");
+    write_plugin("exited", "return {}");
+    auto& bus = mep::crash_event_bus::instance();
+    bus.notify({ "killed", 9, "", {}, true });
+    bus.notify({ "exited", 1, "" });
+
+    auto loader = std::make_shared<plugin_loader>(std::make_shared<plugin_manager>(), std::make_shared<millennium_updater>());
+    const auto backend = loader->get_millennium_backend();
+    const auto check = [](const builtin_payload& crashes)
+    {
+        REQUIRE(crashes.size() == 2);
+        for (const auto& crash : crashes) {
+            const bool killed = crash.at("plugin") == "killed";
+            CHECK(crash.at("signaled") == killed);
+            CHECK(crash.at("exitCode") == (killed ? 9 : 1));
+        }
+    };
+    check(backend->ipc_message_hdlr("Core_GetPendingCrashes", {}));
+    check(backend->ipc_message_hdlr("Core_GetStartConfig", {}).at("pendingCrashes"));
+
+    builtin_payload listed = builtin_payload::array();
+    for (const auto& plugin : backend->ipc_message_hdlr("Core_FindAllPlugins", {})) {
+        if (!plugin.at("crash").is_null()) listed.push_back(plugin.at("crash"));
+    }
+    check(listed);
+
+    bus.acknowledge_crash("killed");
+    bus.acknowledge_crash("exited");
     loader->shutdown();
 }
