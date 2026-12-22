@@ -32,6 +32,7 @@
 
 #include "millennium/http_hooks.h"
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -57,7 +58,9 @@ class theme_webkit_mgr
     std::vector<webkit_item> parse_conditional_data(const nlohmann::json& conditional_patches, const std::string& theme_name);
 
   private:
-    std::vector<int> m_registered_hooks;
+    /** Plugins add hooks from on_load, and several plugins load at the same time. */
+    std::mutex m_registered_hooks_mutex;
+    std::vector<unsigned long long> m_registered_hooks;
     std::shared_ptr<plugin_manager> m_plugin_manager;
     std::shared_ptr<network_hook_ctl> m_network_hook_ctl;
 };
