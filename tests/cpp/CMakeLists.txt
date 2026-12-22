@@ -84,6 +84,23 @@ if(APPLE AND MILLENNIUM_BUILD_MAIN)
   endforeach()
 endif()
 
+if(APPLE AND MILLENNIUM_BUILD_MAIN)
+  add_executable(millennium_http_shutdown_tests test_http_shutdown.cc)
+  target_compile_features(millennium_http_shutdown_tests PRIVATE cxx_std_23)
+  target_include_directories(millennium_http_shutdown_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
+  target_link_libraries(millennium_http_shutdown_tests PRIVATE Millennium Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
+  # Each case sets the process-wide terminate flag. HOME and NO_PROXY keep the
+  # runtime's config and any proxy setting of the machine out of the requests.
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/http_shutdown_home")
+  foreach(test_name IN ITEMS
+      "Http::Get stops waiting once Millennium terminates"
+      "Http::DownloadWithProgress stops once Millennium terminates")
+    add_test(NAME "${test_name}" COMMAND millennium_http_shutdown_tests "${test_name}")
+    set_tests_properties("${test_name}" PROPERTIES TIMEOUT 20
+      ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}/http_shutdown_home;NO_PROXY=*;no_proxy=*")
+  endforeach()
+endif()
+
 add_executable(sdk_health sdk_health.cc)
 target_compile_features(sdk_health PRIVATE cxx_std_23)
 target_link_libraries(sdk_health PRIVATE nlohmann_json::nlohmann_json)
