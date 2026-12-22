@@ -85,6 +85,24 @@ if(APPLE AND MILLENNIUM_BUILD_MAIN)
   endforeach()
 endif()
 
+if(UNIX AND MILLENNIUM_BUILD_MAIN)
+  add_executable(millennium_plugin_http_tests test_plugin_http.cc)
+  target_compile_features(millennium_plugin_http_tests PRIVATE cxx_std_23)
+  target_include_directories(millennium_plugin_http_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
+  target_compile_definitions(millennium_plugin_http_tests PRIVATE GIT_COMMIT_HASH="test") # logger.h needs it
+  target_link_libraries(millennium_plugin_http_tests PRIVATE Millennium Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
+  # Starts a plugin in the real host.
+  add_dependencies(millennium_plugin_http_tests ${MILLENNIUM_RTB_NAME})
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugin_http_home")
+  foreach(test_name IN ITEMS
+      "a plugin's http.get ends when Steam quits"
+      "a plugin's http.download ends when Steam quits")
+    add_test(NAME "${test_name}" COMMAND millennium_plugin_http_tests "${test_name}")
+    set_tests_properties("${test_name}" PROPERTIES TIMEOUT 30
+      ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}/plugin_http_home;NO_PROXY=*;no_proxy=*")
+  endforeach()
+endif()
+
 add_executable(sdk_health sdk_health.cc)
 target_compile_features(sdk_health PRIVATE cxx_std_23)
 target_link_libraries(sdk_health PRIVATE nlohmann_json::nlohmann_json)
