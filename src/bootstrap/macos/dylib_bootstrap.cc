@@ -38,7 +38,10 @@ static bool is_steam_main_process()
 // so the timer starts before chromehtml's and also bounds StopMillennium. It
 // needs no cancelling: this image is never unloaded, and a normal exit ends the
 // process, timer thread included.
-static constexpr auto exit_deadline = std::chrono::seconds(15);
+#ifndef MILLENNIUM_EXIT_DEADLINE_SECONDS
+#define MILLENNIUM_EXIT_DEADLINE_SECONDS 15  // the exit test builds its own copy with a shorter one
+#endif
+static constexpr auto exit_deadline = std::chrono::seconds(MILLENNIUM_EXIT_DEADLINE_SECONDS);
 
 // This release's directory, with a trailing slash. A plain array, because the
 // watchdog reads it after exit() may have run static destructors.
