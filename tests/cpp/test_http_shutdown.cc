@@ -1,6 +1,6 @@
 // Requests through Http:: against a local server that accepts and never answers.
 // They check that shutdown ends a request in flight and that curl's socket is
-// close-on-exec, which libcurl does itself. Each case needs its own process: terminate cannot be reset.
+// close-on-exec, which libcurl does itself. Each case needs its own process: the shutdown flags stay set.
 #include <catch2/catch_test_macros.hpp>
 #include "millennium/http.h"
 #include "millennium/millennium_lifecycle.h"
@@ -114,4 +114,21 @@ TEST_CASE("Http::DownloadWithProgress stops once Millennium terminates", "[http]
     REQUIRE(download.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     REQUIRE_THROWS(download.get());
     REQUIRE_FALSE(std::filesystem::exists(target));
+}
+
+// A Windows quit reaches plugin_loader::shutdown() with only this flag set, and that waits for the threads running plugin requests.
+TEST_CASE("Http::Get stops waiting once the frontend disconnects", "[http][shutdown]")
+{
+    silent_server server;
+    auto request = std::async(std::launch::async, [url = server.url()]
+    {
+        // Retries are on, so this also checks that the retry loop ends.
+        Http::Get(url.c_str(), true, 60L);
+    });
+
+    REQUIRE(server.accept_client() != 0);
+    REQUIRE(request.wait_for(std::chrono::milliseconds(300)) == std::future_status::timeout);
+    millennium_lifecycle::get().disconnect_frontend.store(true);
+    REQUIRE(request.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE_THROWS_AS(request.get(), HttpError);
 }

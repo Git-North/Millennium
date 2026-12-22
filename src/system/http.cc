@@ -95,7 +95,7 @@ using curl_handle = std::unique_ptr<CURL, curl_deleter>;
 /** Aborts an in-flight transfer once Millennium is shutting down, so no thread joined at exit waits on the network. */
 int abort_on_terminate(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
-    return millennium_lifecycle::get().terminate.flag.load() ? 1 : 0;
+    return millennium_lifecycle::get().is_shutting_down() ? 1 : 0;
 }
 
 void apply_common_options(CURL* curl)
@@ -137,7 +137,7 @@ std::string Get(const char* url, bool retry, const long timeout)
             if (!retry) {
                 throw HttpError(std::string("curl GET failed: ") + curl_easy_strerror(res));
             }
-            if (millennium_lifecycle::get().terminate.flag.load()) {
+            if (millennium_lifecycle::get().is_shutting_down()) {
                 throw HttpError("Thread termination flag is set, aborting HTTP request.");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
@@ -170,7 +170,7 @@ std::string Post(const char* url, const std::string& postData, bool retry)
                 break;
             }
 
-            if (millennium_lifecycle::get().terminate.flag.load()) {
+            if (millennium_lifecycle::get().is_shutting_down()) {
                 throw HttpError("Thread termination flag is set, aborting HTTP request.");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
