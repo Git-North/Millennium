@@ -125,6 +125,7 @@ static std::string make_crash_js(const mep::crash_event& ev)
         { "plugin",       ev.plugin_name                                             },
         { "displayName",  ev.display_name.empty() ? ev.plugin_name : ev.display_name },
         { "exitCode",     (uint32_t)ev.exit_code                                     },
+        { "signaled",     ev.signaled                                                },
         { "crashDumpDir", ev.crash_dump_dir                                          }
     };
     return std::format("window.dispatchEvent(new CustomEvent('millennium-plugin-crash',{{detail:{}}}));", detail.dump());

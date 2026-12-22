@@ -16,6 +16,7 @@ struct crash_event
     unsigned long exit_code;
     std::string crash_dump_dir; /* path to crash_dumps/<plugin>-<ts>/, empty if handler didn't run */
     std::string display_name;   /* common_name from plugin.json, empty if not yet resolved */
+    bool signaled = false;      /* exit_code is a POSIX signal number, not an exit status (the frontend labels them differently) */
 };
 
 class crash_event_bus
