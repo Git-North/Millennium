@@ -76,6 +76,12 @@ class millennium_lifecycle
 
     std::atomic<bool> disconnect_frontend{ false }; // Windows only
 
+    /** Whether Steam is quitting. On Windows a quit sets disconnect_frontend, and terminate only when Millennium's DLL detaches. */
+    bool is_shutting_down() const
+    {
+        return terminate.flag.load() || disconnect_frontend.load();
+    }
+
     millennium_lifecycle(const millennium_lifecycle&) = delete;
     millennium_lifecycle& operator=(const millennium_lifecycle&) = delete;
 
