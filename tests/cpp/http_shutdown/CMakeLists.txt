@@ -2,7 +2,7 @@ get_filename_component(_millennium_root "${CMAKE_CURRENT_SOURCE_DIR}/../../.." A
 find_package(Threads REQUIRED)
 
 # Uses the real http.cc, libcurl and shutdown flags. Built from source rather than linked against Millennium,
-# whose Linux build keeps its own C++ runtime, so its exceptions can't be caught here.
+# whose Linux build contains its own C++ runtime, which clashes with the futures used here.
 add_executable(millennium_http_shutdown_tests
   http_shutdown_test.cc
   "${_millennium_root}/src/system/http.cc"
@@ -10,6 +10,7 @@ add_executable(millennium_http_shutdown_tests
 target_compile_features(millennium_http_shutdown_tests PRIVATE cxx_std_23)
 target_include_directories(millennium_http_shutdown_tests BEFORE PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/stubs"
+  "${CMAKE_CURRENT_SOURCE_DIR}/.."
   "${_millennium_root}/src/include"
 )
 target_compile_definitions(millennium_http_shutdown_tests PRIVATE MILLENNIUM_VERSION="test") # for the user agent
