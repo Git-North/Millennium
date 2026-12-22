@@ -52,20 +52,21 @@ static bool is_loaded_image(const std::string& path)
     return false;
 }
 
-// Appends to `inserts` the libraries dyld inserted into steam_osx at launch that
-// it does not list yet. They are read from the environment the kernel recorded
-// for the process (KERN_PROCARGS2) and kept only if they are loaded. Some tools
-// insert themselves into Steam and then unset DYLD_INSERT_LIBRARIES, adding
-// their entry back only to children whose environment has none. Once the child
-// hook is in the variable they back off, so without this the respawned CEF
-// browser would come up without them.
-static void add_launch_inserts(std::string& inserts)
+// Returns, ':'-separated, the libraries dyld inserted into steam_osx at launch
+// that `inserts` does not list. They are read from the environment the kernel
+// recorded for the process (KERN_PROCARGS2) and kept only if they are loaded.
+// Some tools insert themselves into Steam and then unset DYLD_INSERT_LIBRARIES,
+// adding their entry back only to children whose environment has none. Once the
+// child hook is in the variable they back off, so without this the respawned
+// CEF browser would come up without them.
+static std::string launch_inserts_left_out(const std::string& inserts)
 {
+    std::string missing;
     int mib[3] = { CTL_KERN, KERN_PROCARGS2, getpid() };
     size_t size = 0;
-    if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size <= sizeof(int)) return;
+    if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size <= sizeof(int)) return missing;
     std::string args(size, '\0');
-    if (sysctl(mib, 3, args.data(), &size, nullptr, 0) != 0 || size <= sizeof(int)) return;
+    if (sysctl(mib, 3, args.data(), &size, nullptr, 0) != 0 || size <= sizeof(int)) return missing;
 
     // Layout: argc, the executable path, NUL padding, argv, then envp.
     int argc = 0;
@@ -85,14 +86,15 @@ static void add_launch_inserts(std::string& inserts)
             size_t stop = value.find(':', start);
             if (stop == std::string::npos) stop = value.size();
             const std::string path = value.substr(start, stop - start);
-            if (!path.empty() && !has_entry(inserts, path) && is_loaded_image(path)) {
-                inserts += inserts.empty() ? path : ":" + path;
-                os_log(g_log, "keeping %{public}s, inserted at launch, for Steam's children", path.c_str());
+            if (!path.empty() && !has_entry(inserts, path) && !has_entry(missing, path) && is_loaded_image(path)) {
+                missing += missing.empty() ? path : ":" + path;
+                os_log(g_log, "passing %{public}s, inserted at launch, on to the CEF helpers", path.c_str());
             }
             start = stop + 1;
         }
         break;
     }
+    return missing;
 }
 
 // A browser that started before the bootstrap needs a restart to pick up the hook.
@@ -143,12 +145,17 @@ __attribute__((constructor)) static void bootstrap_init()
         inserts += ':';
         inserts += existing;
     }
-    // Libraries inserted at launch that have since left the variable go back in.
-    // This reaches every process steam_osx spawns from now on, games included,
-    // not only the restarted browser: the child hook drops only itself. Loading
-    // them from the hook in the browser instead would come too late for
-    // libraries that interpose, since dyld applies interposing at launch only.
-    add_launch_inserts(inserts);
+    // Libraries inserted at launch that have since left the variable are handed
+    // to the child hook in a variable of their own. The hook relaunches only the
+    // Steam Helper processes with them inserted; every other child, such as an
+    // arm64e app that dyld would kill over a library without that slice, never
+    // sees them. Loading them with dlopen in the helper instead would come too
+    // late for libraries that interpose, since dyld applies interposing at launch.
+    if (const std::string left_out = launch_inserts_left_out(inserts); !left_out.empty()) {
+        setenv("MILLENNIUM_LAUNCH_INSERTS", left_out.c_str(), 1);
+    } else {
+        unsetenv("MILLENNIUM_LAUNCH_INSERTS");
+    }
     setenv("DYLD_INSERT_LIBRARIES", inserts.c_str(), 1);
     setenv("MILLENNIUM_RUNTIME_PATH", runtime.c_str(), 1);
     setenv("MILLENNIUM_HOOK_HELPER_PATH", helper_hook.c_str(), 1);
