@@ -149,6 +149,8 @@ export interface PluginCrashInfo {
 	plugin: string;
 	displayName?: string;
 	exitCode: number;
+	/** True when exitCode is the POSIX signal that killed the plugin; false or missing when it is the exit status. */
+	signaled?: boolean;
 	crashDumpDir?: string;
 }
 

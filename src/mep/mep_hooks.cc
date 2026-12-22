@@ -342,6 +342,7 @@ void register_mep_handlers(router& router, std::shared_ptr<plugin_loader> loader
                  {
                       { "plugin", ev.plugin_name },
                       { "exit_code", ev.exit_code },
+                      { "signaled", ev.signaled },
                       { "crash_dump_dir", ev.crash_dump_dir },
                   }                                  },
             });

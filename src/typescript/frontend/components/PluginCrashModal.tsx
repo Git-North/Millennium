@@ -38,12 +38,21 @@ const UNIX_SIGNALS: Record<number, string> = {
 	31: 'SIGSYS (Bad system call)',
 };
 
-function formatExitCode(code: number): string {
+/**
+ * Formats the crash reason. On Linux and macOS the backend sends either the signal that killed the plugin or its
+ * exit status in the same field, and says which with `signaled`; an exit status must not be shown as a signal
+ * (exit status 1 is not SIGHUP).
+ */
+function formatExitCode(code: number, signaled?: boolean): string {
 	if (pluginSelf.platformType === OSType.Windows) {
 		const u32 = code >>> 0;
 		const hex = `0x${u32.toString(16).toUpperCase().padStart(8, '0')}`;
 		const desc = WIN32_CODES[u32];
 		return desc ? `${hex} (${desc})` : hex;
+	}
+
+	if (!signaled) {
+		return code === 0 ? 'Exit status unavailable' : `Exit code ${code}`;
 	}
 
 	const desc = UNIX_SIGNALS[code];
@@ -108,7 +117,7 @@ const CrashModal = ({ detail, closeModal, onResolve }: { detail: PluginCrashInfo
 			<DialogControlsSection>
 				<DialogControlsSectionHeader>{locale.crashModalDeveloperInfo}</DialogControlsSectionHeader>
 				<Field label={locale.crashModalExitCode} description={locale.crashModalExitCodeDescription} icon={<IconsModule.ExclamationPoint color="red" />}>
-					<code style={{ fontFamily: 'monospace', fontSize: '13px' }}>{formatExitCode(detail.exitCode)}</code>
+					<code style={{ fontFamily: 'monospace', fontSize: '13px' }}>{formatExitCode(detail.exitCode, detail.signaled)}</code>
 				</Field>
 				<Field label={locale.crashModalCrashDump} description={locale.crashModalCrashDumpDescription}>
 					{hasCrashDir && (
