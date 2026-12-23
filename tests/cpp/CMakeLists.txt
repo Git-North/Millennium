@@ -1,6 +1,7 @@
 set(TEST_SOURCES
   ffi_recorder_test.cc
   test_encoding.cc
+  test_crash_timestamp.cc
   test_target_url.cc
   test_sdk_ready.cc
   plugin_deps_test.cc
