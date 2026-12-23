@@ -142,7 +142,14 @@ bool backend_manager::is_any_backend_running(std::string plugin_name)
     return it != m_processes.end() && it->second->is_alive();
 }
 
-bool backend_manager::spawn_plugin(plugin_manager::plugin_t& plugin)
+bool backend_manager::is_backend_connected(const std::string& plugin_name)
+{
+    std::lock_guard<std::mutex> lock(m_processes_mutex);
+    auto it = m_processes.find(plugin_name);
+    return it != m_processes.end() && it->second->is_connected();
+}
+
+bool backend_manager::spawn_plugin(plugin_manager::plugin_t& plugin, const std::function<bool()>& cancelled)
 {
     logger.log("Spawning child process for plugin '{}'", plugin.plugin_name);
 
@@ -186,19 +193,25 @@ bool backend_manager::spawn_plugin(plugin_manager::plugin_t& plugin)
 
     init_params["plugin_format"] = plugin.format;
 
-    auto process = spawn_plugin_process(plugin.plugin_name, exe_path, socket_path, init_params, m_child_request_handler);
+    auto process = spawn_plugin_process(plugin.plugin_name, exe_path, socket_path, init_params, m_child_request_handler, cancelled);
     if (!process) {
-        LOG_ERROR("Failed to spawn child process for plugin '{}'", plugin.plugin_name);
+        if (!cancelled || !cancelled()) LOG_ERROR("Failed to spawn child process for plugin '{}'", plugin.plugin_name);
         m_backend_event_dispatcher->backend_loaded_event_hdlr({ plugin.plugin_name, backend_event_dispatcher::backend_ready_event::BACKEND_LOAD_FAILED });
         return false;
     }
 
     {
         std::lock_guard<std::mutex> lock(m_processes_mutex);
-        m_processes[plugin.plugin_name] = std::move(process);
+        /* shutdown() sets the flag before it takes this lock, so a backend added here is always one it stops */
+        if (!m_has_shutdown.load()) {
+            m_processes[plugin.plugin_name] = std::move(process);
+            return true;
+        }
     }
 
-    return true;
+    /* Millennium shut down while this backend was starting (a plugin enabled just before Steam quit) */
+    process->shutdown();
+    return false;
 }
 
 bool backend_manager::destroy_plugin(const std::string& pluginName, bool isShuttingDown)

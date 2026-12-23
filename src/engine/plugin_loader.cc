@@ -35,6 +35,7 @@
 #include "millennium/millennium_updater.h"
 #include "millennium/filesystem.h"
 #include "millennium/plugin_manager.h"
+#include "millennium/plugin_deps.h"
 #include "millennium/steam_hooks.h"
 #include "millennium/types.h"
 #include "millennium/plugin_loader.h"
@@ -60,6 +61,8 @@
 #include "head/entry_point.h"
 
 #include <curl/curl.h>
+#include <algorithm>
+#include <chrono>
 #include <format>
 
 namespace
@@ -96,10 +99,17 @@ plugin_loader::plugin_loader(std::shared_ptr<plugin_manager> plugin_manager, std
     this->init();
 }
 
-plugin_loader::~plugin_loader() = default;
+plugin_loader::~plugin_loader()
+{
+    if (m_backend_loader.joinable()) m_backend_loader.join();
+}
 
 void plugin_loader::shutdown()
 {
+    /* the launch batch stops starting plugins once this is set; let it finish before the backends go */
+    m_stopping.store(true);
+    if (m_backend_loader.joinable()) m_backend_loader.join();
+
     if (m_crash_listener_id >= 0) {
         mep::crash_event_bus::instance().remove_listener(m_crash_listener_id);
         m_crash_listener_id = -1;
@@ -1123,13 +1133,91 @@ void plugin_loader::start_plugin_backends()
 
     this->log_enabled_plugins();
 
-    for (auto& plugin : *m_enabledPluginsPtr) {
-        if (m_backend_manager->is_any_backend_running(plugin.plugin_name)) {
-            continue;
-        }
-
-        m_backend_manager->spawn_plugin(plugin);
+    std::vector<plugin_manager::plugin_t> to_start;
+    for (const auto& plugin : *m_enabledPluginsPtr) {
+        if (!m_backend_manager->is_any_backend_running(plugin.plugin_name)) to_start.push_back(plugin);
     }
+
+    /* Start them on their own thread. The frontend socket opens next, and the browser's CDP
+       bridge (macOS) gives up after 10 s without it, while slow plugins can take longer. The
+       frontend still waits for every backend to report before it is set up. */
+    m_backend_loader = std::thread([this, to_start = std::move(to_start)]() mutable
+    {
+        this->spawn_backends(std::move(to_start));
+    });
+}
+
+void plugin_loader::spawn_backends(std::vector<plugin_manager::plugin_t> plugins)
+{
+    if (plugins.empty()) return;
+    std::lock_guard<std::mutex> spawn_lock(m_spawn_mutex);
+    const auto terminating = [this] { return m_stopping.load() || millennium_lifecycle::get().terminate.flag.load(); };
+
+    /** How long a plugin may take, after its on_load returned, to call millennium.ready().
+        Steam's UI waits until every plugin has reported, so one that never does must not hold it up. */
+    static constexpr auto ready_timeout = std::chrono::seconds(30);
+
+    std::vector<plugin_deps::load_entry> entries;
+    entries.reserve(plugins.size());
+    for (const auto& plugin : plugins) {
+        entries.push_back({ plugin.plugin_name, plugin_manager::get_required_specs(plugin), plugin_manager::get_ordering_specs(plugin) });
+    }
+
+    using clock = std::chrono::steady_clock;
+    const auto started = clock::now();
+    std::vector<clock::duration> took(plugins.size(), clock::duration::zero());
+
+    /** A plugin counts as loaded once its on_load has returned (spawn_plugin) and it has called
+        millennium.ready(), so a dependent never starts against a half-initialised dependency. */
+    const auto load = [&](size_t i) -> bool
+    {
+        auto& plugin = plugins[i];
+        if (terminating()) return false; /* Steam is quitting: start nothing more */
+        /* a plugin enabled while the launch batch was still running may have been started by it since */
+        if (m_backend_manager->is_backend_connected(plugin.plugin_name)) return true;
+        const auto begin = clock::now();
+        m_backend_event_dispatcher->forget_report(plugin.plugin_name);
+        const bool spawned = m_backend_manager->spawn_plugin(plugin, terminating);
+        took[i] = clock::now() - begin;
+        if (!spawned) return false; /* already reported as failed */
+
+        /* wait in short steps, so neither a quit nor a backend that exits has to sit out the whole timeout */
+        const auto deadline = clock::now() + ready_timeout;
+        std::optional<backend_event_dispatcher::backend_ready_event> event;
+        bool connected = true;
+        while (!event && connected && clock::now() < deadline && !terminating()) {
+            /* look at the connection first: a report sent before the backend exited is then still found */
+            connected = m_backend_manager->is_backend_connected(plugin.plugin_name);
+            event = m_backend_event_dispatcher->wait_for_report(plugin.plugin_name,
+                                                                connected ? std::min(deadline, clock::now() + std::chrono::milliseconds(250)) : clock::now());
+        }
+        took[i] = clock::now() - begin;
+        if (!event && terminating()) return false;
+        if (!event) {
+            if (connected) {
+                logger.warn("'{}' did not call millennium.ready() within {} s of loading; not waiting for it any longer", plugin.plugin_name,
+                            std::chrono::duration_cast<std::chrono::seconds>(ready_timeout).count());
+            } else {
+                logger.warn("'{}' exited before it called millennium.ready()", plugin.plugin_name);
+            }
+            m_backend_event_dispatcher->backend_loaded_event_hdlr({ plugin.plugin_name, backend_event_dispatcher::backend_ready_event::BACKEND_LOAD_FAILED });
+            return false;
+        }
+        return *event == backend_event_dispatcher::backend_ready_event::BACKEND_LOAD_SUCCESS;
+    };
+
+    const auto on_skipped = [&](size_t i, const std::string& because_of)
+    {
+        if (!terminating()) logger.warn("Skipping '{}': it requires '{}', which did not load", plugins[i].plugin_name, because_of);
+        m_backend_event_dispatcher->backend_loaded_event_hdlr({ plugins[i].plugin_name, backend_event_dispatcher::backend_ready_event::BACKEND_LOAD_FAILED });
+    };
+
+    plugin_deps::load_in_dependency_order(entries, load, on_skipped);
+
+    const auto slowest = std::max_element(took.begin(), took.end()) - took.begin();
+    const auto ms = [](clock::duration d) { return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+    logger.log("Started {} plugin backend(s) in {} ms (slowest: '{}', {} ms)", plugins.size(), ms(clock::now() - started), plugins[slowest].plugin_name,
+               ms(took[slowest]));
 }
 void plugin_loader::set_plugin_enable(std::string plugin_name, bool enabled, bool reload_frontend)
 {
@@ -1210,8 +1298,9 @@ void plugin_loader::set_plugins_enabled(const std::vector<std::pair<std::string,
         this->log_enabled_plugins();
 
         /** walk the refreshed snapshot instead of the request list, so a batch of
-            newly enabled plugins spawns in dependency order rather than request order */
-        for (auto& plugin : *m_enabledPluginsPtr) {
+            newly enabled plugins starts in dependency order rather than request order */
+        std::vector<plugin_manager::plugin_t> to_start;
+        for (const auto& plugin : *m_enabledPluginsPtr) {
             const bool just_enabled = std::any_of(plugins.begin(), plugins.end(), [&](const auto& request)
             {
                 return request.second && request.first == plugin.plugin_name;
@@ -1220,8 +1309,9 @@ void plugin_loader::set_plugins_enabled(const std::vector<std::pair<std::string,
             if (!just_enabled) continue;
             if (m_backend_manager->is_any_backend_running(plugin.plugin_name)) continue;
 
-            m_backend_manager->spawn_plugin(plugin);
+            to_start.push_back(plugin);
         }
+        this->spawn_backends(std::move(to_start));
     }
 
     inject_frontend_shims(reload_frontend);

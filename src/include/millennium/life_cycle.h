@@ -32,7 +32,10 @@
 #include "millennium/plugin_manager.h"
 #include <functional>
 #include <string>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <optional>
 
 class backend_event_dispatcher
 {
@@ -73,6 +76,15 @@ class backend_event_dispatcher
     void backend_unloaded_event_hdlr(plugin_t plugin, bool isShuttingDown);
     void reset();
 
+    /** @brief Drops what the plugin reported last time, so a new start waits for its own report. */
+    void forget_report(const std::string& plugin_name);
+
+    /**
+     * @brief Waits until the plugin has reported in (ready or failed), or the deadline passes.
+     * @return The reported event, or nothing on timeout.
+     */
+    std::optional<backend_ready_event> wait_for_report(const std::string& plugin_name, std::chrono::steady_clock::time_point deadline);
+
   private:
     bool are_all_backends_ready();
     std::string str_get_failed_backends();
@@ -83,8 +95,10 @@ class backend_event_dispatcher
         ON_BACKEND_READY_EVENT
     };
 
-    bool is_ready_for_cb = false;
+    /** Plugins that reported in. Guarded by emittedMutex: reports arrive from each plugin's IPC thread. */
     std::vector<plugin_t> emittedPlugins;
+    std::mutex emittedMutex;
+    std::condition_variable emittedChanged;
     std::vector<backend_event> missedEvents;
     std::unordered_map<backend_event, std::vector<event_cb>> listeners;
     std::mutex listenersMutex;

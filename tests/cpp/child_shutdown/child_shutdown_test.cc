@@ -1,6 +1,7 @@
 #include "mep/crash_event_bus.h"
 #include "millennium/child_process.h"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -8,7 +9,6 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
-#include <mutex>
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/resource.h>
@@ -17,8 +17,10 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
+#include <pthread.h>
 #include <vector>
+#include <mutex>
+#include <unistd.h>
 
 extern char** environ;
 using namespace std::chrono_literals;
@@ -73,53 +75,6 @@ static int run_child(const std::string& mode)
     for (;;) pause();
 }
 
-static void run_parent(const std::string& executable, const std::string& mode)
-{
-    int sockets[2];
-    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
-    child_guard child;
-    child.fd = sockets[0];
-    posix_spawn_file_actions_t actions;
-    require(posix_spawn_file_actions_init(&actions) == 0, "spawn actions failed");
-    require(posix_spawn_file_actions_addclose(&actions, sockets[0]) == 0, "spawn close action failed");
-    require(posix_spawn_file_actions_adddup2(&actions, sockets[1], 3) == 0, "spawn dup action failed");
-    if (sockets[1] != 3) require(posix_spawn_file_actions_addclose(&actions, sockets[1]) == 0, "spawn close action failed");
-    char* args[] = {const_cast<char*>(executable.c_str()), const_cast<char*>("--child"), const_cast<char*>(mode.c_str()), nullptr};
-    const int spawned = posix_spawn(&child.pid, executable.c_str(), &actions, nullptr, args, environ);
-    posix_spawn_file_actions_destroy(&actions);
-    close(sockets[1]);
-    require(spawned == 0, "posix_spawn failed");
-
-    auto process = std::make_unique<PluginProcess>("shutdown-test", "", child.fd, child.pid);
-    child.fd = -1; // PluginProcess owns this endpoint now.
-    process->shutdown();
-
-    if (mode == "zombie") {
-        siginfo_t info{};
-        int result;
-        do {
-            result = waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT);
-        } while (result < 0 && errno == EINTR);
-        require(result == 0 && info.si_code == CLD_EXITED && info.si_status == 0, "Could not leave child as a zombie");
-    } else if (mode == "reaped") {
-        int status;
-        require(wait_child(child.pid, &status, 0) == child.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "Could not reap fixture child");
-    }
-
-    const auto start = std::chrono::steady_clock::now();
-    process.reset();
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    std::cout << mode << " destruction: " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
-
-    int status;
-    require(wait_child(child.pid, &status, WNOHANG) == -1 && errno == ECHILD, "Destructor did not reap child");
-    if (mode == "stubborn") {
-        require(elapsed >= 2800ms && elapsed < 5s, "Termination grace period changed");
-    } else {
-        require(elapsed < 1s, "Destructor waited for an already terminated child");
-    }
-}
-
 static void ignore_signal(int) {}
 
 // Stands in for the plugin host when spawn_plugin_process() starts this executable with a socket path.
@@ -131,6 +86,8 @@ static int run_host(const std::string& socket_path)
     action.sa_flags = SA_RESTART; // as the real host installs it for its parent-death signal
     sigaction(SIGHUP, &action, nullptr);
     signal(SIGUSR2, [](int) { _exit(1); });
+
+    const bool exit_early = socket_path.find("exit-early") != std::string::npos;
     if (socket_path.find("connect-late") != std::string::npos) std::this_thread::sleep_for(600ms);
 
     const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -138,12 +95,15 @@ static int run_host(const std::string& socket_path)
     address.sun_family = AF_UNIX;
     socket_path.copy(address.sun_path, sizeof(address.sun_path) - 1);
     if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return 2;
+    if (exit_early) return 7;
 
     for (;;) {
         pollfd poll_fd{fd, POLLIN, 0};
         if (plugin_ipc::sys_poll(&poll_fd, 1, -1) < 0) return 3;
         nlohmann::json request;
         if (!plugin_ipc::read_msg(fd, request)) return 0;
+        // An on_load that never returns: the init request stays unanswered.
+        if (request["method"] == plugin_ipc::parent_method::INIT && request["params"].value("stuck", false)) continue;
         plugin_ipc::write_msg(fd, {{"type", plugin_ipc::TYPE_RESPONSE}, {"id", request.at("id")}, {"result", {{"ok", true}}}});
     }
 }
@@ -153,8 +113,8 @@ static std::string test_socket_path(const std::string& behaviour = "")
     return "/tmp/millennium-child-test-" + std::to_string(getpid()) + behaviour + ".sock";
 }
 
-// On Linux a host gets its parent-death signal when the thread that started it ends, which must not end a host
-// whose Steam is still running.
+// Plugin loader threads end once their plugins have loaded. On Linux that sends each host its parent-death
+// signal, which must not end a host whose Steam is still running.
 static void run_loader_thread_exit(const std::string& executable)
 {
     std::unique_ptr<PluginProcess> process;
@@ -164,8 +124,59 @@ static void run_loader_thread_exit(const std::string& executable)
     // Elsewhere no such signal exists, so send one to check the same handling.
     kill(process->pid(), SIGHUP);
     std::this_thread::sleep_for(200ms);
+    require(process->is_connected(), "Host exited after a signal");
     require(process->call(plugin_ipc::parent_method::GET_METRICS, nullptr, 2s).value("ok", false), "Host stopped answering");
     process->shutdown();
+}
+
+// Steam must not wait out a plugin that hangs in on_load when it quits, and ending it is not a crash.
+static void run_cancel(const std::string& executable)
+{
+    std::atomic<int> crashes{0};
+    const int listener = mep::crash_event_bus::instance().add_listener([&](mep::crash_event) { ++crashes; });
+    const auto start = std::chrono::steady_clock::now();
+    const auto process = spawn_plugin_process("cancel-test", executable, test_socket_path(), {{"stuck", true}}, nullptr,
+                                              [start] { return std::chrono::steady_clock::now() - start > 500ms; });
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    mep::crash_event_bus::instance().remove_listener(listener);
+    require(process == nullptr, "A cancelled start returned a process");
+    require(elapsed < 4s, "A cancelled start kept waiting");
+    require(crashes == 0, "A cancelled start was reported as a crash");
+}
+
+// A quit that comes before the host has even connected must end the start as quickly.
+static void run_cancel_before_connect(const std::string& executable)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto process = spawn_plugin_process("cancel-test", executable, test_socket_path("-connect-late"), nlohmann::json::object(), nullptr, [] { return true; });
+    require(process == nullptr, "A cancelled start returned a process");
+    require(std::chrono::steady_clock::now() - start < 500ms, "A cancelled start waited for the host to connect");
+}
+
+// A host that dies right after connecting must be reported once, with its dump folder, and not waited for.
+static void run_exit_early(const std::string& executable)
+{
+    std::mutex mutex;
+    std::vector<mep::crash_event> crashes;
+    const int listener = mep::crash_event_bus::instance().add_listener([&](const mep::crash_event& event)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        crashes.push_back(event);
+    });
+    constexpr size_t rounds = 40;
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < rounds; ++i) {
+        const auto process = spawn_plugin_process("early-" + std::to_string(i), executable, test_socket_path("-exit-early"), {{"crash_dump_dir", "/dumps"}});
+        require(process == nullptr, "A host that exited counts as started");
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    mep::crash_event_bus::instance().remove_listener(listener);
+    require(elapsed < 15s, "The start of a host that exited was waited for");
+    require(crashes.size() == rounds, "Not every early exit was reported once");
+    for (const auto& crash : crashes) {
+        require(crash.crash_dump_dir == "/dumps", "An early exit was reported without its dump folder");
+        require(crash.exit_code == 7 && !crash.signaled, "An early exit was reported with the wrong status");
+    }
 }
 
 // Steam can have more files open than select() supports; a plugin must still start then.
@@ -239,6 +250,54 @@ static void run_signal_during_connect(const std::string& executable)
     process->shutdown();
 }
 
+static void run_parent(const std::string& executable, const std::string& mode)
+{
+    int sockets[2];
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+    child_guard child;
+    child.fd = sockets[0];
+    posix_spawn_file_actions_t actions;
+    require(posix_spawn_file_actions_init(&actions) == 0, "spawn actions failed");
+    require(posix_spawn_file_actions_addclose(&actions, sockets[0]) == 0, "spawn close action failed");
+    require(posix_spawn_file_actions_adddup2(&actions, sockets[1], 3) == 0, "spawn dup action failed");
+    if (sockets[1] != 3) require(posix_spawn_file_actions_addclose(&actions, sockets[1]) == 0, "spawn close action failed");
+    char* args[] = {const_cast<char*>(executable.c_str()), const_cast<char*>("--child"), const_cast<char*>(mode.c_str()), nullptr};
+    const int spawned = posix_spawn(&child.pid, executable.c_str(), &actions, nullptr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(sockets[1]);
+    require(spawned == 0, "posix_spawn failed");
+
+    auto process = std::make_unique<PluginProcess>("shutdown-test", "", child.fd, child.pid);
+    process->start_reader();
+    child.fd = -1; // PluginProcess owns this endpoint now.
+    process->shutdown();
+
+    if (mode == "zombie") {
+        siginfo_t info{};
+        int result;
+        do {
+            result = waitid(P_PID, child.pid, &info, WEXITED | WNOWAIT);
+        } while (result < 0 && errno == EINTR);
+        require(result == 0 && info.si_code == CLD_EXITED && info.si_status == 0, "Could not leave child as a zombie");
+    } else if (mode == "reaped") {
+        int status;
+        require(wait_child(child.pid, &status, 0) == child.pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "Could not reap fixture child");
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    process.reset();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    std::cout << mode << " destruction: " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
+
+    int status;
+    require(wait_child(child.pid, &status, WNOHANG) == -1 && errno == ECHILD, "Destructor did not reap child");
+    if (mode == "stubborn") {
+        require(elapsed >= 2800ms && elapsed < 5s, "Termination grace period changed");
+    } else {
+        require(elapsed < 1s, "Destructor waited for an already terminated child");
+    }
+}
+
 int main(int argc, char** argv)
 {
     const rlimit no_core{0, 0};
@@ -248,14 +307,18 @@ int main(int argc, char** argv)
     try {
         require(argc == 2, "Expected a test mode");
         const std::string mode(argv[1]);
-        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "crash-status" ||
-                    mode == "signal-during-connect" || mode == "many-open-files" || mode == "loader-thread-exit",
+        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "loader-thread-exit" || mode == "cancel" ||
+                    mode == "cancel-before-connect" || mode == "exit-early" || mode == "signal-during-connect" ||
+                    mode == "crash-status" || mode == "many-open-files",
                 "Unknown mode");
         const std::string executable = std::filesystem::absolute(argv[0]).string();
-        if (mode == "crash-status") run_crash_status(executable);
+        if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
+        else if (mode == "cancel") run_cancel(executable);
+        else if (mode == "cancel-before-connect") run_cancel_before_connect(executable);
+        else if (mode == "exit-early") run_exit_early(executable);
         else if (mode == "signal-during-connect") run_signal_during_connect(executable);
+        else if (mode == "crash-status") run_crash_status(executable);
         else if (mode == "many-open-files") run_many_open_files(executable);
-        else if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
         else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

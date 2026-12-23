@@ -26,8 +26,8 @@
 #include <unistd.h>
 
 #ifdef __APPLE__ // the hook list holds std::regex, which can't be freed here on Linux: Millennium has its own C++ runtime there
-// Plugins call add_browser_css/js, each on its own IPC thread. Without a lock the registry
-// loses hooks or corrupts its memory.
+// Plugins call add_browser_css/js from on_load, each on its own IPC thread. Without a lock the
+// registry loses hooks or corrupts its memory.
 TEST_CASE("browser hooks added by several plugins at once are all registered", "[plugin_loading]")
 {
     constexpr size_t plugin_count = 8, hooks_per_plugin = 500;
@@ -59,6 +59,25 @@ TEST_CASE("browser hooks added by several plugins at once are all registered", "
     CHECK(network->get_hook_list().empty());
 }
 #endif
+
+// A plugin started again (after a crash, say) must be waited for, not judged by its previous report.
+TEST_CASE("a forgotten plugin report is waited for again", "[plugin_loading]")
+{
+    using dispatcher_t = backend_event_dispatcher;
+    dispatcher_t dispatcher(std::make_shared<plugin_manager>());
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+
+    dispatcher.backend_loaded_event_hdlr({ "again", dispatcher_t::backend_ready_event::BACKEND_LOAD_FAILED });
+    dispatcher.backend_loaded_event_hdlr({ "other", dispatcher_t::backend_ready_event::BACKEND_LOAD_SUCCESS });
+    REQUIRE(dispatcher.wait_for_report("again", now()) == dispatcher_t::backend_ready_event::BACKEND_LOAD_FAILED);
+
+    dispatcher.forget_report("again");
+    CHECK_FALSE(dispatcher.wait_for_report("again", now()).has_value());
+    CHECK(dispatcher.wait_for_report("other", now()).has_value());
+
+    dispatcher.backend_loaded_event_hdlr({ "again", dispatcher_t::backend_ready_event::BACKEND_LOAD_SUCCESS });
+    CHECK(dispatcher.wait_for_report("again", now()) == dispatcher_t::backend_ready_event::BACKEND_LOAD_SUCCESS);
+}
 
 // Millennium's folders for the loader tests, made on first use and shared by them, as the config is read only once.
 static const std::filesystem::path& test_home()
@@ -105,16 +124,63 @@ static void write_star_plugin(const std::string& file_name, const std::string& n
     std::ofstream(test_home() / "plugins" / file_name, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
 }
 
-// Adds `name` to a file when it starts.
+// Runs the real loader and plugin host on a plugin whose on_load is slow. Enabling it meanwhile must not start
+// a second process, which would replace the first one and lose its state.
+TEST_CASE("a plugin enabled while the launch batch is starting it is started once", "[plugin_loading]")
+{
+    const auto starts = test_home() / "starts";
+    write_plugin("slow", std::format(R"(
+local millennium = require("millennium")
+local utils = require("utils")
+return {{
+    on_load = function()
+        local file = assert(io.open("{}", "a"))
+        file:write("started\n")
+        file:close()
+        utils.sleep(1000)
+        millennium.ready()
+    end,
+}}
+)", starts.string()));
+    auto plugins = std::make_shared<plugin_manager>();
+    plugins->set_plugin_enabled("slow", true);
+
+    const auto start_count = [&]
+    {
+        std::ifstream file(starts);
+        size_t count = 0;
+        for (std::string line; std::getline(file, line);) ++count;
+        return count;
+    };
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (start_count() == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(start_count() == 1);
+    REQUIRE_FALSE(loader->get_backend_manager()->is_any_backend_running("slow")); // still in on_load
+
+    loader->set_plugin_enable("slow", true, false); // returns once the plugin has settled
+    CHECK(loader->get_backend_manager()->is_any_backend_running("slow"));
+    CHECK(start_count() == 1);
+
+    loader->shutdown();
+    plugins->set_plugin_enabled("slow", false);
+}
+
+// Adds `name` to a file when it starts, then takes a while, so that plugins started side by side overlap.
 static std::string plugin_that_reports_its_start(const std::filesystem::path& starts, const std::string& name)
 {
     return std::format(R"(
 local millennium = require("millennium")
+local utils = require("utils")
 return {{
     on_load = function()
         local file = assert(io.open("{}", "a"))
         file:write("{}\n")
         file:close()
+        utils.sleep(300)
         millennium.ready()
     end,
 }}
@@ -126,7 +192,19 @@ static std::vector<std::string> started_plugins(const std::filesystem::path& sta
     std::vector<std::string> names;
     std::ifstream file(starts);
     for (std::string line; std::getline(file, line);) names.push_back(line);
+    std::sort(names.begin(), names.end());
     return names;
+}
+
+// Waits for the launch batch, which starts plugins on threads of its own.
+static void wait_until_running(plugin_loader& loader, const std::vector<std::string>& names)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto all_run = [&]
+    {
+        return std::all_of(names.begin(), names.end(), [&](const auto& name) { return loader.get_backend_manager()->is_any_backend_running(name); });
+    };
+    while (!all_run() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 // Which copy runs must not depend on the order in which the file system lists the folders.
@@ -195,8 +273,8 @@ TEST_CASE("updates are only looked up for the copy of a plugin that is used", "[
     CHECK(stars == nlohmann::json::array({ { { "id", "offered-star" }, { "commit", "2.0.0" }, { "name", "offered-star-new" } } }));
 }
 
-// An old copy of a plugin next to the new one. Counting both means waiting forever for a
-// second report, so that no plugin's frontend is loaded.
+// An old copy of a plugin next to the new one. Starting both would make them share one socket path, and counting
+// both means waiting forever for a second report, so that no plugin's frontend is loaded.
 TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend", "[plugin_loading]")
 {
     const auto starts = test_home() / "twin-starts";
@@ -211,8 +289,7 @@ TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend
     REQUIRE(ready_calls == 0);
 
     loader->start_plugin_backends();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (ready_calls == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    loader->set_plugin_enable("twin", true, false); // returns once the plugin has settled
     CHECK(ready_calls == 1);
     CHECK(loader->get_backend_manager()->is_any_backend_running("twin"));
     CHECK(started_plugins(starts) == std::vector<std::string>{ "new" });
@@ -224,17 +301,20 @@ TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend
 // A socket path holds about 100 characters, so the end of a long plugin name is cut off.
 TEST_CASE("plugins with long, similar names both start", "[plugin_loading]")
 {
+    const auto starts = test_home() / "long-starts";
     const std::string first = std::string(110, 'n') + "-1", second = std::string(110, 'n') + "-2";
     auto plugins = std::make_shared<plugin_manager>();
     for (const auto& name : { first, second }) {
-        write_plugin(name, "return {}");
+        write_plugin(name, plugin_that_reports_its_start(starts, name));
         plugins->set_plugin_enabled(name, true);
     }
 
     auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
     loader->start_plugin_backends();
+    wait_until_running(*loader, { first, second });
     CHECK(loader->get_backend_manager()->is_any_backend_running(first));
     CHECK(loader->get_backend_manager()->is_any_backend_running(second));
+    CHECK(started_plugins(starts) == std::vector<std::string>{ first, second });
 
     loader->shutdown();
     for (const auto& name : { first, second }) plugins->set_plugin_enabled(name, false);
@@ -244,6 +324,51 @@ TEST_CASE("plugins with long, similar names both start", "[plugin_loading]")
         left_behind += file.path().filename().string().starts_with(std::format("millennium-plugin-{}-", getpid()));
     }
     CHECK(left_behind == 0);
+}
+
+// Plugins that start side by side also use Millennium's functions at the same time, each from its own thread there.
+TEST_CASE("plugins can use Millennium's functions while others start", "[plugin_loading]")
+{
+    const auto starts = test_home() / "busy-starts";
+    auto plugins = std::make_shared<plugin_manager>();
+    std::vector<std::string> names;
+    for (int i = 1; i <= 8; ++i) names.push_back("busy" + std::to_string(i));
+    for (const auto& name : names) {
+        write_plugin(name, std::format(R"(
+local millennium = require("millennium")
+local logger = require("logger")
+return {{
+    on_load = function()
+        for i = 1, 40 do
+            logger:info("message " .. i)
+            millennium.config.set("key" .. (i % 5), i)
+            assert(millennium.config.get("key" .. (i % 5)) == i)
+            millennium.config.get_all()
+            local id = millennium.add_browser_css("a" .. i .. ".css", ".*")
+            millennium.add_browser_js("b" .. i .. ".js", ".*")
+            millennium.remove_browser_module(id)
+            assert(millennium.is_plugin_enabled("{0}"))
+            millennium.version()
+            millennium.cmp_version("1.0.0", "2.0.0")
+        end
+        local file = assert(io.open("{1}", "a"))
+        file:write("{0}\n")
+        file:close()
+        millennium.ready()
+    end,
+}}
+)", name, starts.string()));
+        plugins->set_plugin_enabled(name, true);
+    }
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+    wait_until_running(*loader, names);
+    CHECK(started_plugins(starts) == names);
+    for (const auto& name : names) CHECK(loader->get_backend_manager()->is_any_backend_running(name));
+
+    loader->shutdown();
+    for (const auto& name : names) plugins->set_plugin_enabled(name, false);
 }
 
 // The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.

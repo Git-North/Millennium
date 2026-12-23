@@ -73,6 +73,11 @@ class plugin_manager
 
     void sort_by_dependencies(std::vector<plugin_t>& plugins);
 
+    /** @brief The plugin's "requires" specs (hard dependencies); empty for plugins that cannot declare any. */
+    static std::vector<std::string> get_required_specs(const plugin_t& plugin);
+    /** @brief The plugin's "dependencies" specs (soft, ordering only); empty for plugins that cannot declare any. */
+    static std::vector<std::string> get_ordering_specs(const plugin_t& plugin);
+
     /**
      * @brief Drop enabled plugins whose "requires" are not satisfied by another plugin that stays in the list.
      * Repeats until stable, so a plugin that needed a dropped plugin is dropped as well.

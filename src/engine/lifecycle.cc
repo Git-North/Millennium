@@ -44,6 +44,7 @@
  */
 std::string backend_event_dispatcher::str_get_failed_backends()
 {
+    std::lock_guard<std::mutex> lock(emittedMutex);
     std::string failedBackends;
 
     for (const auto& plugin : this->emittedPlugins) {
@@ -68,6 +69,7 @@ std::string backend_event_dispatcher::str_get_failed_backends()
  */
 std::string backend_event_dispatcher::str_get_successful_backends()
 {
+    std::lock_guard<std::mutex> lock(emittedMutex);
     std::string successfulBackends;
 
     for (const auto& plugin : this->emittedPlugins) {
@@ -89,10 +91,15 @@ std::string backend_event_dispatcher::str_get_successful_backends()
 bool backend_event_dispatcher::are_all_backends_ready()
 {
     const std::size_t pluginCount = m_plugin_manager->get_enabled_backends().size();
+    std::size_t emittedCount;
+    {
+        std::lock_guard<std::mutex> lock(emittedMutex);
+        emittedCount = emittedPlugins.size();
+    }
 
-    logger.log("\033[1;35mEnabled Plugins: {}, Loaded Plugins : {}\033[0m", pluginCount, emittedPlugins.size());
+    logger.log("\033[1;35mEnabled Plugins: {}, Loaded Plugins : {}\033[0m", pluginCount, emittedCount);
 
-    if (this->emittedPlugins.size() == pluginCount) {
+    if (emittedCount == pluginCount) {
         const std::string failedBackends = str_get_failed_backends();
         const std::string successfulBackends = str_get_successful_backends();
 
@@ -113,7 +120,7 @@ bool backend_event_dispatcher::are_all_backends_ready()
  * are loaded, it proceeds to invoke and remove callbacks associated with the `ON_BACKEND_READY_EVENT`.
  *
  * If there are no listeners for the `ON_BACKEND_READY_EVENT`, the event is recorded as missed and will
- * be attempted later. Once the callbacks are executed, the `isReadyForCallback` flag is set to `true`.
+ * be attempted later.
  *
  * Error Handling:
  * - If the backend status is not ready, the function does nothing.
@@ -143,7 +150,6 @@ void backend_event_dispatcher::update()
                     logger.warn("Unknown exception during callback");
                 }
             }
-            is_ready_for_cb = true;
         } else {
             missedEvents.push_back(ON_BACKEND_READY_EVENT);
         }
@@ -163,20 +169,24 @@ void backend_event_dispatcher::backend_loaded_event_hdlr(plugin_t plugin)
         logger.log("Successfully loaded '{}'", plugin.pluginName);
     }
 
-    /* deduplicate by plugin name — if the same plugin emits more than once
-       (e.g. a re-spawn or unexpected duplicate), the list would exceed
-       pluginCount and are_all_backends_ready() would never return true,
-       preventing Steam from being patched. */
-    auto it = std::find_if(this->emittedPlugins.begin(), this->emittedPlugins.end(), [&](const plugin_t& p)
     {
-        return p.pluginName == plugin.pluginName;
-    });
+        std::lock_guard<std::mutex> lock(emittedMutex);
+        /* deduplicate by plugin name — if the same plugin emits more than once
+           (e.g. a re-spawn or unexpected duplicate), the list would exceed
+           pluginCount and are_all_backends_ready() would never return true,
+           preventing Steam from being patched. */
+        auto it = std::find_if(this->emittedPlugins.begin(), this->emittedPlugins.end(), [&](const plugin_t& p)
+        {
+            return p.pluginName == plugin.pluginName;
+        });
 
-    if (it != this->emittedPlugins.end()) {
-        *it = plugin;
-    } else {
-        this->emittedPlugins.push_back(plugin);
+        if (it != this->emittedPlugins.end()) {
+            *it = plugin;
+        } else {
+            this->emittedPlugins.push_back(plugin);
+        }
     }
+    emittedChanged.notify_all();
 
     this->update();
 }
@@ -190,9 +200,8 @@ void backend_event_dispatcher::backend_unloaded_event_hdlr(plugin_t plugin, bool
 {
     assert(plugin.pluginName.empty() == false);
 
-    // Use mutex to protect emittedPlugins access
     {
-        std::unique_lock<std::mutex> lock(listenersMutex);
+        std::lock_guard<std::mutex> lock(emittedMutex);
 
         // remove the plugin from the emitted list
         auto it = std::remove_if(this->emittedPlugins.begin(), this->emittedPlugins.end(), [&](const plugin_t& p)
@@ -217,8 +226,11 @@ void backend_event_dispatcher::backend_unloaded_event_hdlr(plugin_t plugin, bool
  */
 void backend_event_dispatcher::reset()
 {
+    {
+        std::lock_guard<std::mutex> lock(emittedMutex);
+        emittedPlugins.clear();
+    }
     std::unique_lock<std::mutex> lock(listenersMutex);
-    emittedPlugins.clear();
     listeners.clear();
     missedEvents.clear();
 }
@@ -235,4 +247,30 @@ void backend_event_dispatcher::on_all_backends_ready(event_cb callback)
     }
 
     this->update();
+}
+
+void backend_event_dispatcher::forget_report(const std::string& plugin_name)
+{
+    std::lock_guard<std::mutex> lock(emittedMutex);
+    std::erase_if(emittedPlugins, [&](const plugin_t& p)
+    {
+        return p.pluginName == plugin_name;
+    });
+}
+
+std::optional<backend_event_dispatcher::backend_ready_event> backend_event_dispatcher::wait_for_report(const std::string& plugin_name,
+                                                                                                   std::chrono::steady_clock::time_point deadline)
+{
+    std::unique_lock<std::mutex> lock(emittedMutex);
+    std::optional<backend_ready_event> event;
+    emittedChanged.wait_until(lock, deadline, [&]
+    {
+        const auto it = std::find_if(emittedPlugins.begin(), emittedPlugins.end(), [&](const plugin_t& p)
+        {
+            return p.pluginName == plugin_name;
+        });
+        if (it != emittedPlugins.end()) event = it->event;
+        return event.has_value();
+    });
+    return event;
 }

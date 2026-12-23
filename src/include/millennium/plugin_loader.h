@@ -45,6 +45,8 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <nlohmann/json.hpp>
 
 class plugin_loader : public std::enable_shared_from_this<plugin_loader>
@@ -80,6 +82,8 @@ class plugin_loader : public std::enable_shared_from_this<plugin_loader>
     void devtools_connection_hdlr(std::shared_ptr<cdp_client> cdp);
 
     void log_enabled_plugins();
+    /** Starts the given plugins' backends, independent ones in parallel; returns when all have settled. */
+    void spawn_backends(std::vector<plugin_manager::plugin_t> plugins);
     void register_packed_plugin_resources(const std::vector<plugin_manager::plugin_t>& plugins);
     std::shared_ptr<std::thread> connect_steam_socket(std::shared_ptr<socket_utils> socketHelpers);
 
@@ -109,4 +113,11 @@ class plugin_loader : public std::enable_shared_from_this<plugin_loader>
     int m_crash_listener_id = -1;
 
     std::atomic<bool> m_skip_next_inject_reload{ false };
+
+    /** Starts the backends at launch, so the frontend socket opens without waiting for them. */
+    std::thread m_backend_loader;
+    /** Set by shutdown(): on Windows Steam's quit does not set millennium_lifecycle's terminate flag before it. */
+    std::atomic<bool> m_stopping{ false };
+    /** Held while backends are being started, so a runtime enable cannot start a plugin the launch batch is starting. */
+    std::mutex m_spawn_mutex;
 };

@@ -34,12 +34,12 @@
 #include "millennium/win32_text.h"
 #include "mep/crash_event_bus.h"
 
-#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 
 #ifdef _WIN32
@@ -128,6 +128,10 @@ static void remove_socket_file(const std::string& socket_path)
 PluginProcess::PluginProcess(const std::string& plugin_name, const std::string& socket_path, plugin_ipc::socket_fd client_fd, pid_type pid, request_handler handler)
     : m_plugin_name(plugin_name), m_socket_path(socket_path), m_client_fd(client_fd), m_pid(pid), m_request_handler(std::move(handler))
 {
+}
+
+void PluginProcess::start_reader()
+{
     m_reader_thread = std::thread(&PluginProcess::reader_thread_fn, this);
 }
 
@@ -154,9 +158,10 @@ PluginProcess::~PluginProcess()
 
     /* make sure the child is actually gone */
 #ifdef _WIN32
-    if (is_alive()) {
-        TerminateProcess(m_process_handle, 1);
+    if (m_process_handle != INVALID_HANDLE_VALUE) {
+        if (is_alive()) TerminateProcess(m_process_handle, 1);
         CloseHandle(m_process_handle);
+        m_process_handle = INVALID_HANDLE_VALUE;
     }
 #else
     if (m_pid > 0) {
@@ -210,6 +215,8 @@ nlohmann::json PluginProcess::call(const std::string& method, const nlohmann::js
 
     {
         std::lock_guard<std::mutex> lock(m_pending_mutex);
+        /* the reader clears m_running before it fails what is pending, so an entry added after that would never be answered */
+        if (!m_running.load()) throw std::runtime_error("child disconnected: " + m_plugin_name);
         m_pending[id] = entry;
     }
 
@@ -502,7 +509,10 @@ void PluginProcess::detect_child_exit()
 #ifdef _WIN32
     if (m_process_handle == INVALID_HANDLE_VALUE) return;
 
-    WaitForSingleObject(m_process_handle, 3000);
+    if (WaitForSingleObject(m_process_handle, 3000) == WAIT_TIMEOUT) {
+        LOG_ERROR("Plugin '{}' closed IPC socket unexpectedly but process is still alive (pid={})", m_plugin_name, m_pid);
+        return;
+    }
     DWORD exit_code = 0;
     GetExitCodeProcess(m_process_handle, &exit_code);
 
@@ -549,9 +559,21 @@ void PluginProcess::detect_child_exit()
 #endif
 }
 
+#if !defined(_WIN32) && !defined(__linux__)
+/* macOS has no SOCK_CLOEXEC or accept4, so a new descriptor is inheritable until fcntl marks it.
+   Plugin backends start on several threads at once; holding this lock from socket()/accept() to fcntl()
+   and across fork() keeps one plugin host from inheriting another plugin's IPC socket, which would
+   keep that socket open after its own host died and hide the crash. */
+static std::mutex s_inheritable_fd_mutex;
+#endif
+
 std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_name, const std::string& exe_path, const std::string& socket_path, const nlohmann::json& init_params,
-                                                    PluginProcess::request_handler handler)
+                                                    PluginProcess::request_handler handler, const std::function<bool()>& cancelled)
 {
+    /* how often the waits below look at `cancelled` */
+    static constexpr auto poll_step = std::chrono::milliseconds(250);
+    const auto is_cancelled = [&cancelled] { return cancelled && cancelled(); };
+
     /* set up a listening socket for the child to connect back to */
     remove_socket_file(socket_path);
 
@@ -562,14 +584,16 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (server_fd < 0) {
 #else
+    std::unique_lock<std::mutex> fd_lock(s_inheritable_fd_mutex);
     plugin_ipc::socket_fd server_fd = static_cast<plugin_ipc::socket_fd>(::socket(AF_UNIX, SOCK_STREAM, 0));
     if (server_fd < 0) {
 #endif
         LOG_ERROR("[spawn] socket() failed for plugin '{}'", plugin_name);
         return nullptr;
     }
-#if defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__linux__)
     ::fcntl(server_fd, F_SETFD, FD_CLOEXEC);
+    fd_lock.unlock();
 #endif
 
     sockaddr_un addr{};
@@ -606,7 +630,7 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     HANDLE hJob = INVALID_HANDLE_VALUE;
     {
         hJob = CreateJobObjectW(nullptr, nullptr);
-        if (hJob != INVALID_HANDLE_VALUE) {
+        if (hJob != nullptr) {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
             jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
@@ -616,6 +640,7 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
             }
         } else {
             LOG_ERROR("[spawn] CreateJobObjectW failed for plugin '{}' (error: {})", plugin_name, GetLastError());
+            hJob = INVALID_HANDLE_VALUE; /* it returns null on failure, unlike the check used below */
         }
 
         /* exe_path is in the ANSI code page like every other path.string(), socket_path is UTF-8 */
@@ -651,6 +676,9 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     }
 #else
     {
+#if !defined(_WIN32) && !defined(__linux__)
+        std::lock_guard<std::mutex> fork_lock(s_inheritable_fd_mutex);
+#endif
         child_pid = ::fork();
         if (child_pid < 0) {
             LOG_ERROR("[spawn] fork() failed for plugin '{}'", plugin_name);
@@ -675,25 +703,26 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
        SO_RCVTIMEO on a listening socket is inherited by accepted sockets on Windows,
        which would silently timeout all recv() calls on the IPC channel) */
     {
-#ifdef _WIN32
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(server_fd, &fds);
-        struct timeval tv = { 10, 0 };
-        const int ready = ::select(0, &fds, nullptr, nullptr, &tv);
-#else
-        /* not select(), which can't handle descriptors above FD_SETSIZE, and Steam may have that many open */
-        struct pollfd fds = { server_fd, POLLIN, 0 };
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        int ready;
-        do {
-            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-            ready = ::poll(&fds, 1, std::max(0, static_cast<int>(left.count())));
+        int ready = 0;
+        while (ready == 0 && !is_cancelled() && std::chrono::steady_clock::now() < deadline) {
+#ifdef _WIN32
+            /* select() may change both, so set them up again for every step */
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(server_fd, &fds);
+            struct timeval tv = { 0, static_cast<decltype(timeval::tv_usec)>(std::chrono::microseconds(poll_step).count()) };
+            ready = ::select(0, &fds, nullptr, nullptr, &tv);
+#else
+            /* not select(), which can't handle descriptors above FD_SETSIZE, and Steam may have that many open */
+            struct pollfd fds = { server_fd, POLLIN, 0 };
+            ready = ::poll(&fds, 1, static_cast<int>(poll_step.count()));
             /* a signal, such as SIGCHLD when another plugin exits, is not a failed connection */
-        } while (ready < 0 && errno == EINTR);
+            if (ready < 0 && errno == EINTR) ready = 0;
 #endif
+        }
         if (ready <= 0) {
-            LOG_ERROR("[spawn] accept() timed out waiting for plugin '{}' to connect", plugin_name);
+            if (!is_cancelled()) LOG_ERROR("[spawn] accept() timed out waiting for plugin '{}' to connect", plugin_name);
             plugin_ipc::close_fd(server_fd);
 #ifdef _WIN32
             TerminateProcess(hProcess, 1);
@@ -711,8 +740,10 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
 #elif defined(_WIN32)
     plugin_ipc::socket_fd client_fd = static_cast<plugin_ipc::socket_fd>(::accept(server_fd, nullptr, nullptr));
 #else
-plugin_ipc::socket_fd client_fd = static_cast<plugin_ipc::socket_fd>(::accept(server_fd, nullptr, nullptr));
-if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    std::unique_lock<std::mutex> accept_lock(s_inheritable_fd_mutex);
+    plugin_ipc::socket_fd client_fd = static_cast<plugin_ipc::socket_fd>(::accept(server_fd, nullptr, nullptr));
+    if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    accept_lock.unlock();
 #endif
     plugin_ipc::close_fd(server_fd);
 
@@ -750,6 +781,9 @@ if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
         process->m_pending[0] = entry;
     }
 
+    /* only now: a child that exits at once needs its handle, its dump folder and the init entry above to be reported */
+    process->start_reader();
+
     /* tell the child who it is and what to load */
     nlohmann::json init_msg = {
         { "type",   plugin_ipc::TYPE_REQUEST        },
@@ -763,9 +797,25 @@ if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
         return nullptr;
     }
 
-    if (future.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
-        LOG_ERROR("[spawn] init response timed out for plugin '{}'", plugin_name);
-        return nullptr;
+    /* the child answers init once the plugin's on_load has returned; name a slow one
+       early, since plugins that depend on it wait for it */
+    const auto init_sent = std::chrono::steady_clock::now();
+    bool warned = false;
+    while (future.wait_for(poll_step) != std::future_status::ready) {
+        if (is_cancelled()) {
+            /* we end the child on purpose, so its exit must not be reported as a crash */
+            process->m_shutdown_initiated.store(true, std::memory_order_release);
+            return nullptr;
+        }
+        const auto waited = std::chrono::steady_clock::now() - init_sent;
+        if (waited >= std::chrono::seconds(30)) {
+            LOG_ERROR("[spawn] init response timed out for plugin '{}'", plugin_name);
+            return nullptr;
+        }
+        if (!warned && waited >= std::chrono::seconds(5)) {
+            logger.warn("Plugin '{}' is still in on_load after 5 s", plugin_name);
+            warned = true;
+        }
     }
 
     try {

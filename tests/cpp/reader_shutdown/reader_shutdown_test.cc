@@ -143,6 +143,7 @@ TEST_CASE("stopping a backend ends its waiting reader", "[reader_shutdown]")
 {
     connection pair;
     auto process = std::make_unique<PluginProcess>("waiting", "", pair.steam, 0);
+    process->start_reader();
     std::this_thread::sleep_for(300ms);
 
     std::promise<void> ended;
@@ -168,6 +169,7 @@ TEST_CASE("a backend's socket stays open while its reader works", "[reader_shutd
         gate.wait();
         return nullptr;
     });
+    process->start_reader();
     REQUIRE(plugin_ipc::write_msg(pair.host, {{"type", plugin_ipc::TYPE_REQUEST}, {"id", 1}, {"method", "anything"}}));
     REQUIRE(entered.get_future().wait_for(5s) == std::future_status::ready);
 

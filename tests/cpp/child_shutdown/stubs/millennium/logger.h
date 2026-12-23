@@ -4,6 +4,7 @@
 struct child_shutdown_test_logger
 {
     template <typename... Args> void log(Args&&...) {}
+    template <typename... Args> void warn(Args&&...) {}
 };
 
 inline child_shutdown_test_logger logger;

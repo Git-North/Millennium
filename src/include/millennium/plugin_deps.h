@@ -30,6 +30,7 @@
 
 #pragma once
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -70,5 +71,43 @@ std::map<std::string, size_t> index_by_name(const std::vector<std::pair<std::str
  * @return Indices into `plugins` in load order.
  */
 std::vector<size_t> resolve_load_order(const std::vector<std::pair<std::string, std::vector<std::string>>>& plugins, std::vector<std::string>& out_cycle);
+
+/** A plugin to load: its name, the specs it requires (hard) and the specs it only orders after (soft). */
+struct load_entry
+{
+    std::string name;
+    std::vector<std::string> requires_specs;
+    std::vector<std::string> after_specs;
+};
+
+enum class load_outcome
+{
+    loaded,
+    failed,
+    /** Not attempted because something it requires failed or was skipped. */
+    skipped,
+};
+
+/**
+ * @brief Load every plugin as early as its dependencies allow, in parallel where they don't depend on each other.
+ *
+ * Plugins without dependencies in the list start at once, each on its own thread. When a plugin
+ * settles, the thread that settled the last dependency of a waiting plugin goes on to load it,
+ * starting new threads only for any further plugins that became ready at the same time. So each
+ * plugin is started exactly once, by a single parent, and the threads form a tree.
+ *
+ * A plugin whose required plugin fails or is skipped is skipped too, and so is everything that
+ * requires it; `on_skipped` is called once for each, with the name of the dependency that caused
+ * it. A failed "after" (soft) dependency only stops being waited for. Dependencies on names not in
+ * the list are ignored. Dependencies between plugins of the same cycle are ignored, since they
+ * have no valid order: the cycle's members start together once their other dependencies settle.
+ *
+ * `load` runs once per plugin, on any thread, and returns whether the plugin loaded. Both
+ * callbacks may run concurrently. The call returns when every plugin has settled.
+ *
+ * @return The outcome of each plugin, by index.
+ */
+std::vector<load_outcome> load_in_dependency_order(const std::vector<load_entry>& plugins, const std::function<bool(size_t)>& load,
+                                                   const std::function<void(size_t, const std::string& because_of)>& on_skipped);
 
 } // namespace plugin_deps
