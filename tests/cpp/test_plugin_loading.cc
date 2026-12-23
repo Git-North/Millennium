@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 
 #ifdef __APPLE__ // the hook list holds std::regex, which can't be freed here on Linux: Millennium has its own C++ runtime there
 // Plugins call add_browser_css/js, each on its own IPC thread. Without a lock the registry
@@ -76,6 +77,31 @@ static void write_plugin(const std::string& name)
     std::filesystem::create_directories(folder / "backend");
     std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua" }})", name);
     std::ofstream(folder / "backend" / "main.lua") << "return {}";
+}
+
+// A socket path holds about 100 characters, so the end of a long plugin name is cut off.
+TEST_CASE("plugins with long, similar names both start", "[plugin_loading]")
+{
+    const std::string first = std::string(110, 'n') + "-1", second = std::string(110, 'n') + "-2";
+    auto plugins = std::make_shared<plugin_manager>();
+    for (const auto& name : { first, second }) {
+        write_plugin(name);
+        plugins->set_plugin_enabled(name, true);
+    }
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+    CHECK(loader->get_backend_manager()->is_any_backend_running(first));
+    CHECK(loader->get_backend_manager()->is_any_backend_running(second));
+
+    loader->shutdown();
+    for (const auto& name : { first, second }) plugins->set_plugin_enabled(name, false);
+
+    size_t left_behind = 0;
+    for (const auto& file : std::filesystem::directory_iterator("/tmp")) {
+        left_behind += file.path().filename().string().starts_with(std::format("millennium-plugin-{}-", getpid()));
+    }
+    CHECK(left_behind == 0);
 }
 
 // The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.

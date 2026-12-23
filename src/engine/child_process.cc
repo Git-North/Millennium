@@ -582,6 +582,16 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
         return nullptr;
     }
 
+    /* Removes the socket file if the start fails; later PluginProcess does. sun_path, as a long path was cut off. */
+    struct socket_file
+    {
+        const char* path;
+        ~socket_file()
+        {
+            if (path) remove_socket_file(path);
+        }
+    } bound{ addr.sun_path };
+
     if (::listen(server_fd, 1) < 0) {
         LOG_ERROR("[spawn] listen() failed for plugin '{}'", plugin_name);
         plugin_ipc::close_fd(server_fd);
@@ -723,7 +733,8 @@ if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
         return nullptr;
     }
 
-    auto process = std::make_unique<PluginProcess>(plugin_name, socket_path, client_fd, child_pid, std::move(handler));
+    auto process = std::make_unique<PluginProcess>(plugin_name, addr.sun_path, client_fd, child_pid, std::move(handler));
+    bound.path = nullptr;
 
 #ifdef _WIN32
     process->m_process_handle = hProcess;

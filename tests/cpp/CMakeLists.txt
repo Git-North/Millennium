@@ -82,6 +82,8 @@ if(UNIX AND MILLENNIUM_BUILD_MAIN)
     # std::regex and the like, which crashes.
     target_link_options(millennium_plugin_loading_tests PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/no_exports.map")
   endif()
+  # One of the tests starts plugins in the real host.
+  add_dependencies(millennium_plugin_loading_tests ${MILLENNIUM_RTB_NAME})
   add_test(NAME millennium_plugin_loading_tests COMMAND millennium_plugin_loading_tests)
   # Keeps the tests away from the user's own plugins and config.
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/plugin_loading_home")
