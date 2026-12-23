@@ -20,9 +20,21 @@ add_subdirectory(cpp)
 if(MILLENNIUM_BUILD_MAIN)
     add_subdirectory(lua)
     if(APPLE)
+        # The real bootstrap with a short exit deadline, so the test need not wait 15 s for the watchdog.
+        add_library(millennium_exit_test_bootstrap SHARED "${CMAKE_SOURCE_DIR}/src/bootstrap/macos/dylib_bootstrap.cc")
+        target_compile_features(millennium_exit_test_bootstrap PRIVATE cxx_std_23)
+        target_compile_definitions(millennium_exit_test_bootstrap PRIVATE
+            __MILLENNIUM_OUTPUT_NAME__="${MILLENNIUM_OUTPUT_NAME}"
+            __MILLENNIUM_HOOK_HELPER_OUTPUT_NAME__="${MILLENNIUM_HOOK_HELPER_OUTPUT_NAME}"
+            __MILLENNIUM_CHILD_HOOK_OUTPUT_NAME__="${MILLENNIUM_CHILD_HOOK_OUTPUT_NAME}"
+            MILLENNIUM_EXIT_DEADLINE_SECONDS=2)
         add_test(NAME macos_runtime_update
             COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/macos/runtime_update.sh"
                     "$<TARGET_FILE_DIR:Millennium>" "${CMAKE_C_COMPILER}" ${CMAKE_OSX_ARCHITECTURES})
+        add_test(NAME macos_runtime_exit
+            COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/macos/runtime_exit.sh"
+                    "$<TARGET_FILE:millennium_exit_test_bootstrap>" "${CMAKE_C_COMPILER}" ${CMAKE_OSX_ARCHITECTURES})
+        set_tests_properties(macos_runtime_exit PROPERTIES TIMEOUT 30)
         add_test(NAME macos_install_failures
             COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/macos/runtime_install.sh"
                     "$<TARGET_FILE_DIR:Millennium>")
@@ -53,7 +65,7 @@ if(MILLENNIUM_RUN_TESTS_ON_BUILD)
     if(MILLENNIUM_BUILD_MAIN)
         list(APPEND _run_tests_deps millennium_lua_tests Millennium)
         if(APPLE)
-            list(APPEND _run_tests_deps macos_runtime)
+            list(APPEND _run_tests_deps macos_runtime millennium_exit_test_bootstrap)
         endif()
     endif()
     if(TARGET millennium_loopback_test)
