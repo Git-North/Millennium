@@ -25,7 +25,7 @@ target_include_directories(millennium_child_shutdown_test BEFORE PRIVATE
 )
 target_link_libraries(millennium_child_shutdown_test PRIVATE Threads::Threads nlohmann_json::nlohmann_json)
 
-foreach(_mode zombie reaped sigterm stubborn crash-status)
+foreach(_mode zombie reaped sigterm stubborn crash-status signal-during-connect many-open-files)
   add_test(NAME child_shutdown_${_mode} COMMAND millennium_child_shutdown_test ${_mode})
   set_tests_properties(child_shutdown_${_mode} PROPERTIES TIMEOUT 15)
 endforeach()

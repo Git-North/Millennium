@@ -34,7 +34,9 @@
 #include "millennium/win32_text.h"
 #include "mep/crash_event_bus.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <future>
@@ -659,18 +661,26 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     }
 #endif
 
-    /* wait for the child to connect back (10s timeout via select, not SO_RCVTIMEO —
+    /* wait for the child to connect back (10s timeout via select or poll, not SO_RCVTIMEO —
        SO_RCVTIMEO on a listening socket is inherited by accepted sockets on Windows,
        which would silently timeout all recv() calls on the IPC channel) */
     {
+#ifdef _WIN32
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(server_fd, &fds);
         struct timeval tv = { 10, 0 };
-#ifdef _WIN32
-        int ready = ::select(0, &fds, nullptr, nullptr, &tv);
+        const int ready = ::select(0, &fds, nullptr, nullptr, &tv);
 #else
-        int ready = ::select(static_cast<int>(server_fd) + 1, &fds, nullptr, nullptr, &tv);
+        /* not select(), which can't handle descriptors above FD_SETSIZE, and Steam may have that many open */
+        struct pollfd fds = { server_fd, POLLIN, 0 };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        int ready;
+        do {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            ready = ::poll(&fds, 1, std::max(0, static_cast<int>(left.count())));
+            /* a signal, such as SIGCHLD when another plugin exits, is not a failed connection */
+        } while (ready < 0 && errno == EINTR);
 #endif
         if (ready <= 0) {
             LOG_ERROR("[spawn] accept() timed out waiting for plugin '{}' to connect", plugin_name);
