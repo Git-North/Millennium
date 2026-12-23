@@ -1,0 +1,125 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "millennium/environment.h"
+#include "millennium/life_cycle.h"
+#include "millennium/millennium_updater.h"
+#include "millennium/plugin_loader.h"
+#include "millennium/plugin_manager.h"
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+// Millennium's folders for the loader tests, made on first use and shared by them, as the config is read only once.
+static const std::filesystem::path& test_home()
+{
+    static const auto home = []
+    {
+        auto path = std::filesystem::path(platform::environment::get("HOME")) / "loader-tests";
+        std::filesystem::remove_all(path);
+        for (const auto& [name, folder] : { std::pair{ "MILLENNIUM__CONFIG_PATH", "config" }, { "MILLENNIUM__PLUGINS_PATH", "plugins" }, { "MILLENNIUM__LOGS_PATH", "logs" } }) {
+            std::filesystem::create_directories(path / folder);
+            platform::environment::set(name, (path / folder).string());
+        }
+        // No update check, so the tests need no network.
+        std::ofstream(path / "config" / "config.json") << R"({ "general": { "checkForPluginAndThemeUpdates": false } })";
+        return path;
+    }();
+    return home;
+}
+
+static void write_plugin(const std::string& name, const std::string& main_lua, const std::string& folder_name = "", const std::string& version = "")
+{
+    const auto folder = test_home() / "plugins" / (folder_name.empty() ? name : folder_name);
+    std::filesystem::create_directories(folder / "backend");
+    std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua"{1} }})", name,
+                                                        version.empty() ? "" : std::format(R"(, "version": "{}")", version));
+    std::ofstream(folder / "backend" / "main.lua") << main_lua;
+}
+
+// Adds `name` to a file when it starts.
+static std::string plugin_that_reports_its_start(const std::filesystem::path& starts, const std::string& name)
+{
+    return std::format(R"(
+local millennium = require("millennium")
+return {{
+    on_load = function()
+        local file = assert(io.open("{}", "a"))
+        file:write("{}\n")
+        file:close()
+        millennium.ready()
+    end,
+}}
+)", starts.string(), name);
+}
+
+static std::vector<std::string> started_plugins(const std::filesystem::path& starts)
+{
+    std::vector<std::string> names;
+    std::ifstream file(starts);
+    for (std::string line; std::getline(file, line);) names.push_back(line);
+    return names;
+}
+
+// Which copy runs must not depend on the order in which the file system lists the folders.
+TEST_CASE("of a plugin installed twice, the newest copy is used", "[plugin_loading]")
+{
+    struct copy
+    {
+        std::string folder, version;
+    };
+    const auto used_folder = [](const copy& first, const copy& second)
+    {
+        for (const auto& [folder, version] : { first, second }) write_plugin("copied", "return {}", folder, version);
+        std::vector<std::string> folders;
+        for (const auto& plugin : plugin_manager().get_all_plugins()) {
+            if (plugin.plugin_name == "copied") folders.push_back(plugin.plugin_base_dir.filename().string());
+        }
+        for (const auto& folder : { first.folder, second.folder }) std::filesystem::remove_all(test_home() / "plugins" / folder);
+        REQUIRE(folders.size() == 1);
+        return folders.front();
+    };
+
+    // The higher version wins. As text, "1.9.0" would come after "1.10.0".
+    CHECK(used_folder({ "copied-a", "1.9.0" }, { "copied-b", "1.10.0" }) == "copied-b");
+    CHECK(used_folder({ "copied-a", "1.10.0" }, { "copied-b", "1.9.0" }) == "copied-a");
+    CHECK(used_folder({ "copied-a", "v1.0.0" }, { "copied-b", "1.0.1" }) == "copied-b");
+    // A version that can't be read loses to one that can.
+    CHECK(used_folder({ "copied-a", "" }, { "copied-b", "0.1.0" }) == "copied-b");
+    CHECK(used_folder({ "copied-a", "0.1.0" }, { "copied-b", "latest" }) == "copied-a");
+    // Otherwise the folder name that sorts first, which is the original's next to a "copied (1)" or "copied-backup".
+    CHECK(used_folder({ "copied-backup", "1.0.0" }, { "copied", "1.0.0" }) == "copied");
+    CHECK(used_folder({ "copied", "" }, { "copied (1)", "" }) == "copied");
+}
+
+// An old copy of a plugin next to the new one. Counting both means waiting forever for a
+// second report, so that no plugin's frontend is loaded.
+TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend", "[plugin_loading]")
+{
+    const auto starts = test_home() / "twin-starts";
+    write_plugin("twin", plugin_that_reports_its_start(starts, "old"), "twin-a", "1.0.0");
+    write_plugin("twin", plugin_that_reports_its_start(starts, "new"), "twin-b", "2.0.0");
+    auto plugins = std::make_shared<plugin_manager>();
+    plugins->set_plugin_enabled("twin", true);
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    std::atomic<int> ready_calls = 0;
+    loader->get_backend_event_dispatcher()->on_all_backends_ready([&ready_calls] { ++ready_calls; });
+    REQUIRE(ready_calls == 0);
+
+    loader->start_plugin_backends();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ready_calls == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(ready_calls == 1);
+    CHECK(loader->get_backend_manager()->is_any_backend_running("twin"));
+    CHECK(started_plugins(starts) == std::vector<std::string>{ "new" });
+
+    loader->shutdown();
+    plugins->set_plugin_enabled("twin", false);
+}
