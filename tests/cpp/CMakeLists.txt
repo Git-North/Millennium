@@ -33,6 +33,7 @@ catch_discover_tests(millennium_cpp_tests)
 
 add_subdirectory(cdp_shutdown)
 add_subdirectory(http_shutdown)
+add_subdirectory(inline_hook)
 
 if(UNIX)
   add_subdirectory(posix_lifecycle)

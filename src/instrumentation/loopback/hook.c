@@ -779,8 +779,7 @@ __attribute__((constructor)) static void posix_initialize_trampoline(void)
         return;
     }
 
-    long ps = sysconf(_SC_PAGESIZE);
-    mprotect((void*)((uintptr_t)cef_fn & ~(ps - 1)), ps, PROT_READ | PROT_EXEC);
+    snare_protect(cef_fn, JMP_INSN_LEN, PROT_READ | PROT_EXEC);
 }
 #elif defined(_WIN32)
 #define fn(x) #x

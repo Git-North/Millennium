@@ -46,7 +46,7 @@ if(MILLENNIUM_BUILD_TESTS)
 endif()
 
 if(MILLENNIUM_RUN_TESTS_ON_BUILD)
-    set(_run_tests_deps millennium_cpp_tests millennium_cdp_shutdown_test millennium_reader_shutdown_tests millennium_http_shutdown_tests)
+    set(_run_tests_deps millennium_cpp_tests millennium_cdp_shutdown_test millennium_reader_shutdown_tests millennium_http_shutdown_tests millennium_inline_hook_test)
     if(UNIX)
         list(APPEND _run_tests_deps millennium_posix_lifecycle_test millennium_logger_concurrency_test millennium_child_shutdown_test)
     endif()
