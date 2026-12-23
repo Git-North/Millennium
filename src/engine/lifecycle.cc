@@ -120,7 +120,7 @@ bool backend_event_dispatcher::are_all_backends_ready()
  * are loaded, it proceeds to invoke and remove callbacks associated with the `ON_BACKEND_READY_EVENT`.
  *
  * If there are no listeners for the `ON_BACKEND_READY_EVENT`, the event is recorded as missed and will
- * be attempted later. Once the callbacks are executed, the `isReadyForCallback` flag is set to `true`.
+ * be attempted later.
  *
  * Error Handling:
  * - If the backend status is not ready, the function does nothing.
@@ -150,7 +150,6 @@ void backend_event_dispatcher::update()
                     logger.warn("Unknown exception during callback");
                 }
             }
-            is_ready_for_cb = true;
         } else {
             missedEvents.push_back(ON_BACKEND_READY_EVENT);
         }

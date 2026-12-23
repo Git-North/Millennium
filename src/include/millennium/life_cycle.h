@@ -95,7 +95,6 @@ class backend_event_dispatcher
         ON_BACKEND_READY_EVENT
     };
 
-    bool is_ready_for_cb = false;
     /** Plugins that reported in. Guarded by emittedMutex: reports arrive from each plugin's IPC thread. */
     std::vector<plugin_t> emittedPlugins;
     std::mutex emittedMutex;
