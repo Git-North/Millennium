@@ -219,6 +219,51 @@ TEST_CASE("plugins with long, similar names both start", "[plugin_loading]")
     CHECK(left_behind == 0);
 }
 
+// Plugins that start side by side also use Millennium's functions at the same time, each from its own thread there.
+TEST_CASE("plugins can use Millennium's functions while others start", "[plugin_loading]")
+{
+    const auto starts = test_home() / "busy-starts";
+    auto plugins = std::make_shared<plugin_manager>();
+    std::vector<std::string> names;
+    for (int i = 1; i <= 8; ++i) names.push_back("busy" + std::to_string(i));
+    for (const auto& name : names) {
+        write_plugin(name, std::format(R"(
+local millennium = require("millennium")
+local logger = require("logger")
+return {{
+    on_load = function()
+        for i = 1, 40 do
+            logger:info("message " .. i)
+            millennium.config.set("key" .. (i % 5), i)
+            assert(millennium.config.get("key" .. (i % 5)) == i)
+            millennium.config.get_all()
+            local id = millennium.add_browser_css("a" .. i .. ".css", ".*")
+            millennium.add_browser_js("b" .. i .. ".js", ".*")
+            millennium.remove_browser_module(id)
+            assert(millennium.is_plugin_enabled("{0}"))
+            millennium.version()
+            millennium.cmp_version("1.0.0", "2.0.0")
+        end
+        local file = assert(io.open("{1}", "a"))
+        file:write("{0}\n")
+        file:close()
+        millennium.ready()
+    end,
+}}
+)", name, starts.string()));
+        plugins->set_plugin_enabled(name, true);
+    }
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+    loader->set_plugin_enable(names.front(), true, false); // returns once all have settled
+    CHECK(started_plugins(starts) == names);
+    for (const auto& name : names) CHECK(loader->get_backend_manager()->is_any_backend_running(name));
+
+    loader->shutdown();
+    for (const auto& name : names) plugins->set_plugin_enabled(name, false);
+}
+
 // The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.
 TEST_CASE("the frontend is told whether a crash was a signal", "[plugin_loading]")
 {
