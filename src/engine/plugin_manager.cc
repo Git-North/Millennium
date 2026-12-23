@@ -200,7 +200,7 @@ static bool is_preferred_copy(const plugin_manager::plugin_t& a, const plugin_ma
     const auto read_version = [](const plugin_manager::plugin_t& plugin) -> std::optional<std::string>
     {
         auto version = read_plugin_version(plugin);
-        if (version.starts_with('v')) version.erase(0, 1);
+        if (version.starts_with('v') || version.starts_with('V')) version.erase(0, 1);
         try {
             semver::cmp(version, version); /* throws if it can't be compared */
             return version;
@@ -266,6 +266,11 @@ std::vector<plugin_manager::plugin_t> plugin_manager::get_all_plugins()
     /** Find the remaining plugins from the user plugins folder. */
     try {
         for (const auto& entry : std::filesystem::directory_iterator(plugin_path)) {
+            /** An interrupted update can leave its download behind, which would count as the newest copy. */
+            if (entry.path().filename().string().starts_with("__tmp_")) {
+                continue;
+            }
+
             /* v2 plugins */
             if (entry.is_regular_file() && entry.path().extension() == ".star") {
                 auto result = parse_star_file(entry.path());

@@ -60,7 +60,6 @@ class plugin_installer
     std::optional<nlohmann::json> read_plugin_metadata(const std::filesystem::path& pluginPath);
     std::vector<nlohmann::json> get_plugin_data();
 
-    std::optional<nlohmann::json> read_star_plugin_metadata(const std::filesystem::path& starPath);
     std::vector<nlohmann::json> get_star_plugin_data();
     bool update_star_plugin(const std::string& id, const std::string& name, const std::string& commit, const std::filesystem::path& starPath);
 };

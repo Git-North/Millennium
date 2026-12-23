@@ -1,17 +1,21 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "head/plugin_mgr.h"
 #include "millennium/environment.h"
 #include "millennium/life_cycle.h"
 #include "millennium/millennium_updater.h"
 #include "millennium/plugin_loader.h"
 #include "millennium/plugin_manager.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,6 +45,24 @@ static void write_plugin(const std::string& name, const std::string& main_lua, c
     std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua"{1} }})", name,
                                                         version.empty() ? "" : std::format(R"(, "version": "{}")", version));
     std::ofstream(folder / "backend" / "main.lua") << main_lua;
+}
+
+// The smallest .star file Millennium reads: a header, one table entry and the metadata.
+static void write_star_plugin(const std::string& file_name, const std::string& name, const std::string& version)
+{
+    const auto metadata = nlohmann::json::to_msgpack({ { "id", name }, { "name", name }, { "version", version }, { "sourceCommit", version } });
+    std::vector<uint8_t> file(12 + 256);
+    const std::string magic = "STAR";
+    std::copy(magic.begin(), magic.end(), file.begin());
+    file[4] = 2; // format version
+    file[6] = 1; // number of sections
+    file[12] = 1; // the section's kind: metadata
+    file[12 + 8] = static_cast<uint8_t>(file.size() & 0xff); // where it starts
+    file[12 + 9] = static_cast<uint8_t>(file.size() >> 8);
+    REQUIRE(metadata.size() < 256);
+    file[12 + 16] = static_cast<uint8_t>(metadata.size());
+    file.insert(file.end(), metadata.begin(), metadata.end());
+    std::ofstream(test_home() / "plugins" / file_name, std::ios::binary).write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
 }
 
 // Adds `name` to a file when it starts.
@@ -90,12 +112,47 @@ TEST_CASE("of a plugin installed twice, the newest copy is used", "[plugin_loadi
     CHECK(used_folder({ "copied-a", "1.9.0" }, { "copied-b", "1.10.0" }) == "copied-b");
     CHECK(used_folder({ "copied-a", "1.10.0" }, { "copied-b", "1.9.0" }) == "copied-a");
     CHECK(used_folder({ "copied-a", "v1.0.0" }, { "copied-b", "1.0.1" }) == "copied-b");
+    CHECK(used_folder({ "copied-a", "1.0.0" }, { "copied-b", "V1.0.1" }) == "copied-b");
     // A version that can't be read loses to one that can.
     CHECK(used_folder({ "copied-a", "" }, { "copied-b", "0.1.0" }) == "copied-b");
     CHECK(used_folder({ "copied-a", "0.1.0" }, { "copied-b", "latest" }) == "copied-a");
     // Otherwise the folder name that sorts first, which is the original's next to a "copied (1)" or "copied-backup".
     CHECK(used_folder({ "copied-backup", "1.0.0" }, { "copied", "1.0.0" }) == "copied");
     CHECK(used_folder({ "copied", "" }, { "copied (1)", "" }) == "copied");
+}
+
+// An update that was cut short leaves its download in the plugins folder. It is newer than the installed copy.
+TEST_CASE("the leftover download of an update is not used as a plugin", "[plugin_loading]")
+{
+    const std::string leftover = "__tmp_0b7e.star", leftover_folder = "__tmp_1c8f";
+    write_star_plugin("updated.star", "updated", "1.0.0");
+    write_star_plugin(leftover, "updated", "2.0.0");
+    write_plugin("updated", "return {}", leftover_folder, "3.0.0");
+
+    std::vector<std::string> files;
+    for (const auto& plugin : plugin_manager().get_all_plugins()) {
+        if (plugin.plugin_name == "updated") files.push_back(plugin.plugin_base_dir.filename().string());
+    }
+    for (const auto& name : { std::string("updated.star"), leftover, leftover_folder }) std::filesystem::remove_all(test_home() / "plugins" / name);
+    CHECK(files == std::vector<std::string>{ "updated.star" });
+}
+
+// Updating the ignored copy could make it the newest one, so that a different copy runs after an update.
+TEST_CASE("updates are only looked up for the copy of a plugin that is used", "[plugin_loading]")
+{
+    for (const auto& [folder, version] : { std::pair{ "offered-old", "1.0.0" }, { "offered-new", "2.0.0" } }) {
+        write_plugin("offered", "return {}", folder, version);
+        std::ofstream(test_home() / "plugins" / folder / "metadata.json") << std::format(R"({{ "id": "{0}", "commit": "{0}" }})", version);
+    }
+    write_star_plugin("offered-star-old.star", "offered-star", "1.0.0");
+    write_star_plugin("offered-star-new.star", "offered-star", "2.0.0");
+
+    head::plugin_installer installer({}, std::make_shared<plugin_manager>(), nullptr);
+    const auto folders = installer.get_updater_request_body(), stars = installer.get_star_updater_request_body();
+    for (const auto* name : { "offered-old", "offered-new", "offered-star-old.star", "offered-star-new.star" }) std::filesystem::remove_all(test_home() / "plugins" / name);
+
+    CHECK(folders == nlohmann::json::array({ { { "id", "2.0.0" }, { "commit", "2.0.0" }, { "name", "offered-new" } } }));
+    CHECK(stars == nlohmann::json::array({ { { "id", "offered-star" }, { "commit", "2.0.0" }, { "name", "offered-star-new" } } }));
 }
 
 // An old copy of a plugin next to the new one. Counting both means waiting forever for a

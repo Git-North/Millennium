@@ -203,43 +203,27 @@ std::optional<nlohmann::json> head::plugin_installer::read_plugin_metadata(const
 std::vector<nlohmann::json> head::plugin_installer::get_plugin_data()
 {
     std::vector<nlohmann::json> pluginData;
-    const auto pluginsPath = get_plugins_path();
-    if (!std::filesystem::exists(pluginsPath)) {
-        std::filesystem::create_directories(pluginsPath);
-        return pluginData;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(pluginsPath)) {
-        if (!entry.is_directory()) continue;
+    /** Not every folder: an update offered for an ignored copy could change which copy is used. */
+    for (const auto& plugin : m_plugin_manager->get_all_plugins()) {
+        if (plugin.format == ::plugin_manager::plugin_format::star) continue;
 
-        auto metadata = read_plugin_metadata(entry.path());
+        auto metadata = read_plugin_metadata(plugin.plugin_base_dir);
         if (metadata) pluginData.push_back(*metadata);
     }
     return pluginData;
 }
 
-std::optional<nlohmann::json> head::plugin_installer::read_star_plugin_metadata(const std::filesystem::path& starPath)
-{
-    auto plugin = parse_star_file(starPath);
-    if (!plugin) return std::nullopt;
-
-    return nlohmann::json{
-        { "id",     plugin->plugin_json.value("name", std::string{})         },
-        { "commit", plugin->plugin_json.value("sourceCommit", std::string{}) },
-        { "name",   starPath.stem().string()                                 }
-    };
-}
-
 std::vector<nlohmann::json> head::plugin_installer::get_star_plugin_data()
 {
     std::vector<nlohmann::json> pluginData;
-    const auto pluginsPath = get_plugins_path();
-    if (!std::filesystem::exists(pluginsPath)) return pluginData;
+    for (const auto& plugin : m_plugin_manager->get_all_plugins()) {
+        if (plugin.format != ::plugin_manager::plugin_format::star) continue;
 
-    for (const auto& entry : std::filesystem::directory_iterator(pluginsPath)) {
-        if (!entry.is_regular_file() || entry.path().extension() != ".star") continue;
-
-        auto metadata = read_star_plugin_metadata(entry.path());
-        if (metadata) pluginData.push_back(*metadata);
+        pluginData.push_back({
+            { "id",     plugin.plugin_name                                      },
+            { "commit", plugin.plugin_json.value("sourceCommit", std::string{}) },
+            { "name",   plugin.plugin_base_dir.stem().string()                  }
+        });
     }
     return pluginData;
 }
