@@ -64,7 +64,6 @@
 #include <algorithm>
 #include <chrono>
 #include <format>
-#include <set>
 
 namespace
 {
@@ -1150,9 +1149,6 @@ void plugin_loader::start_plugin_backends()
 
 void plugin_loader::spawn_backends(std::vector<plugin_manager::plugin_t> plugins)
 {
-    /* a plugin installed twice has one backend, from the copy that comes first */
-    std::set<std::string> names;
-    std::erase_if(plugins, [&names](const auto& plugin) { return !names.insert(plugin.plugin_name).second; });
     if (plugins.empty()) return;
     std::lock_guard<std::mutex> spawn_lock(m_spawn_mutex);
     const auto terminating = [this] { return m_stopping.load() || millennium_lifecycle::get().terminate.flag.load(); };

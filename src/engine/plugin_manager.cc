@@ -37,6 +37,8 @@
 #include "millennium/semver.h"
 #include "millennium/star_parser.h"
 #include <format>
+#include <optional>
+#include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -177,6 +179,78 @@ plugin_manager::plugin_t plugin_manager::get_plugin_internal_metadata(nlohmann::
     return plugin;
 }
 
+/**
+ * @brief The plugin's declared version, or an empty string when it is missing or not a string.
+ */
+static std::string read_plugin_version(const plugin_manager::plugin_t& plugin)
+{
+    const auto version = plugin.plugin_json.find("version");
+    return version != plugin.plugin_json.end() && version->is_string() ? version->get<std::string>() : std::string();
+}
+
+/**
+ * @brief Whether `a` is the copy to use when `a` and `b` are two copies of one plugin.
+ *
+ * The newest one is: an older copy is usually a backup or a leftover. Versions that can't be read count
+ * as the oldest. Between equals, the folder or file name that sorts first is used, so that every
+ * computer makes the same choice, whatever order its file system lists the folders in.
+ */
+static bool is_preferred_copy(const plugin_manager::plugin_t& a, const plugin_manager::plugin_t& b)
+{
+    const auto read_version = [](const plugin_manager::plugin_t& plugin) -> std::optional<std::string>
+    {
+        auto version = read_plugin_version(plugin);
+        if (version.starts_with('v')) version.erase(0, 1);
+        try {
+            semver::cmp(version, version); /* throws if it can't be compared */
+            return version;
+        } catch (const std::invalid_argument&) {
+            return std::nullopt;
+        }
+    };
+
+    const auto version_a = read_version(a), version_b = read_version(b);
+    if (version_a.has_value() != version_b.has_value()) return version_a.has_value();
+    if (version_a) {
+        if (const int order = semver::cmp(*version_a, *version_b); order != 0) return order > 0;
+    }
+    return a.plugin_base_dir.filename() < b.plugin_base_dir.filename();
+}
+
+void plugin_manager::keep_one_copy_each(std::vector<plugin_t>& plugins)
+{
+    std::map<std::string, size_t> used;
+    for (size_t i = 0; i < plugins.size(); ++i) {
+        const auto [it, is_first] = used.try_emplace(plugins[i].plugin_name, i);
+        if (!is_first && is_preferred_copy(plugins[i], plugins[it->second])) it->second = i;
+    }
+    if (used.size() == plugins.size()) return;
+
+    std::vector<plugin_t> kept, ignored;
+    for (size_t i = 0; i < plugins.size(); ++i) {
+        (used.at(plugins[i].plugin_name) == i ? kept : ignored).push_back(std::move(plugins[i]));
+    }
+    plugins = std::move(kept);
+
+    const auto describe = [](const plugin_t& plugin)
+    {
+        const auto version = read_plugin_version(plugin);
+        return std::format("'{}' (version {})", plugin.plugin_base_dir.string(), version.empty() ? "<unset>" : version);
+    };
+    for (const auto& copy : ignored) {
+        const auto it = std::find_if(plugins.begin(), plugins.end(), [&](const auto& plugin)
+        {
+            return plugin.plugin_name == copy.plugin_name;
+        });
+        const auto used_copy = describe(*it), ignored_copy = describe(copy);
+
+        /** The plugin list is rebuilt on every scan, so warn once per pair of copies. */
+        if (this->should_log_once(std::format("copy:{}:{}", used_copy, ignored_copy))) {
+            logger.warn("plugin '{}' is installed more than once: using {}, ignoring {}", copy.plugin_name, used_copy, ignored_copy);
+        }
+    }
+}
+
 std::vector<plugin_manager::plugin_t> plugin_manager::get_all_plugins()
 {
     std::vector<plugin_manager::plugin_t> plugins;
@@ -223,6 +297,7 @@ std::vector<plugin_manager::plugin_t> plugin_manager::get_all_plugins()
                 LOG_ERROR("An error occurred parsing plugin '{}', exception: {}", entry.path().string(), exception.what());
             }
         }
+        this->keep_one_copy_each(plugins);
     } catch (const std::exception& ex) {
         LOG_ERROR("Fall back exception caught trying to parse plugins. {}", ex.what());
     }
@@ -307,15 +382,6 @@ static std::vector<std::string> read_dependency_specs(const plugin_manager::plug
 
     specs.insert(specs.end(), soft.begin(), soft.end());
     return specs;
-}
-
-/**
- * @brief The plugin's declared version, or an empty string when it is missing or not a string.
- */
-static std::string read_plugin_version(const plugin_manager::plugin_t& plugin)
-{
-    const auto version = plugin.plugin_json.find("version");
-    return version != plugin.plugin_json.end() && version->is_string() ? version->get<std::string>() : std::string();
 }
 
 /**

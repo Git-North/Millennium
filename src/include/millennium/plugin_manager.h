@@ -65,6 +65,7 @@ class plugin_manager
         std::string backend_entry;
     };
 
+    /** @brief The installed plugins, one entry per name: of a plugin installed more than once, only the copy in use. */
     std::vector<plugin_t> get_all_plugins();
     std::vector<plugin_t> get_enabled_backends();
     std::vector<plugin_t> get_enabled_plugins();
@@ -108,6 +109,9 @@ class plugin_manager
   private:
     void lint_plugin(json json, std::string pluginName);
     plugin_t get_plugin_internal_metadata(json json, std::filesystem::directory_entry entry);
+
+    /** @brief Reduce plugins that share a name to the copy to use, and log which one that is. */
+    void keep_one_copy_each(std::vector<plugin_t>& plugins);
 
     bool should_log_once(const std::string& key);
 

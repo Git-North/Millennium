@@ -11,6 +11,7 @@
 #include "millennium/plugin_manager.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -93,11 +94,12 @@ static const std::filesystem::path& test_home()
     return home;
 }
 
-static void write_plugin(const std::string& name, const std::string& main_lua, const std::string& folder_name = "")
+static void write_plugin(const std::string& name, const std::string& main_lua, const std::string& folder_name = "", const std::string& version = "")
 {
     const auto folder = test_home() / "plugins" / (folder_name.empty() ? name : folder_name);
     std::filesystem::create_directories(folder / "backend");
-    std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua" }})", name);
+    std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua"{1} }})", name,
+                                                        version.empty() ? "" : std::format(R"(, "version": "{}")", version));
     std::ofstream(folder / "backend" / "main.lua") << main_lua;
 }
 
@@ -173,21 +175,57 @@ static std::vector<std::string> started_plugins(const std::filesystem::path& sta
     return names;
 }
 
-// An old copy of a plugin next to the new one. Starting both at once would make them share one socket path.
-TEST_CASE("two plugins with the same name start one backend", "[plugin_loading]")
+// Which copy runs must not depend on the order in which the file system lists the folders.
+TEST_CASE("of a plugin installed twice, the newest copy is used", "[plugin_loading]")
+{
+    struct copy
+    {
+        std::string folder, version;
+    };
+    const auto used_folder = [](const copy& first, const copy& second)
+    {
+        for (const auto& [folder, version] : { first, second }) write_plugin("copied", "return {}", folder, version);
+        std::vector<std::string> folders;
+        for (const auto& plugin : plugin_manager().get_all_plugins()) {
+            if (plugin.plugin_name == "copied") folders.push_back(plugin.plugin_base_dir.filename().string());
+        }
+        for (const auto& folder : { first.folder, second.folder }) std::filesystem::remove_all(test_home() / "plugins" / folder);
+        REQUIRE(folders.size() == 1);
+        return folders.front();
+    };
+
+    // The higher version wins. As text, "1.9.0" would come after "1.10.0".
+    CHECK(used_folder({ "copied-a", "1.9.0" }, { "copied-b", "1.10.0" }) == "copied-b");
+    CHECK(used_folder({ "copied-a", "1.10.0" }, { "copied-b", "1.9.0" }) == "copied-a");
+    CHECK(used_folder({ "copied-a", "v1.0.0" }, { "copied-b", "1.0.1" }) == "copied-b");
+    // A version that can't be read loses to one that can.
+    CHECK(used_folder({ "copied-a", "" }, { "copied-b", "0.1.0" }) == "copied-b");
+    CHECK(used_folder({ "copied-a", "0.1.0" }, { "copied-b", "latest" }) == "copied-a");
+    // Otherwise the folder name that sorts first, which is the original's next to a "copied (1)" or "copied-backup".
+    CHECK(used_folder({ "copied-backup", "1.0.0" }, { "copied", "1.0.0" }) == "copied");
+    CHECK(used_folder({ "copied", "" }, { "copied (1)", "" }) == "copied");
+}
+
+// An old copy of a plugin next to the new one. Starting both would make them share one socket path, and counting
+// both means waiting forever for a second report, so that no plugin's frontend is loaded.
+TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend", "[plugin_loading]")
 {
     const auto starts = test_home() / "twin-starts";
-    write_plugin("twin", plugin_that_reports_its_start(starts, "twin"), "twin-old");
-    write_plugin("twin", plugin_that_reports_its_start(starts, "twin"), "twin-new");
+    write_plugin("twin", plugin_that_reports_its_start(starts, "old"), "twin-a", "1.0.0");
+    write_plugin("twin", plugin_that_reports_its_start(starts, "new"), "twin-b", "2.0.0");
     auto plugins = std::make_shared<plugin_manager>();
     plugins->set_plugin_enabled("twin", true);
-    REQUIRE(plugins->get_enabled_backends().size() == 2);
 
     auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    std::atomic<int> ready_calls = 0;
+    loader->get_backend_event_dispatcher()->on_all_backends_ready([&ready_calls] { ++ready_calls; });
+    REQUIRE(ready_calls == 0);
+
     loader->start_plugin_backends();
     loader->set_plugin_enable("twin", true, false); // returns once the plugin has settled
+    CHECK(ready_calls == 1);
     CHECK(loader->get_backend_manager()->is_any_backend_running("twin"));
-    CHECK(started_plugins(starts) == std::vector<std::string>{ "twin" });
+    CHECK(started_plugins(starts) == std::vector<std::string>{ "new" });
 
     loader->shutdown();
     plugins->set_plugin_enabled("twin", false);
