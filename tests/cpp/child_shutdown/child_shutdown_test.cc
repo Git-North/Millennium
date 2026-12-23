@@ -1,15 +1,21 @@
+#include "mep/crash_event_bus.h"
 #include "millennium/child_process.h"
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <mutex>
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 extern char** environ;
 using namespace std::chrono_literals;
@@ -111,16 +117,72 @@ static void run_parent(const std::string& executable, const std::string& mode)
     }
 }
 
+// Stands in for the plugin host when spawn_plugin_process() starts this executable with a socket path.
+static int run_host(const std::string& socket_path)
+{
+    alarm(10);
+    signal(SIGUSR2, [](int) { _exit(1); });
+
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    socket_path.copy(address.sun_path, sizeof(address.sun_path) - 1);
+    if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return 2;
+
+    for (;;) {
+        nlohmann::json request;
+        if (!plugin_ipc::read_msg(fd, request)) return 0;
+        plugin_ipc::write_msg(fd, {{"type", plugin_ipc::TYPE_RESPONSE}, {"id", request.at("id")}, {"result", {{"ok", true}}}});
+    }
+}
+
+// The crash dialog reads exit_code as a signal only when signaled is set, so both must match how the host ended.
+static void run_crash_status(const std::string& executable)
+{
+    std::mutex mutex;
+    std::vector<mep::crash_event> crashes;
+    const int listener = mep::crash_event_bus::instance().add_listener([&](const mep::crash_event& event)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        crashes.push_back(event);
+    });
+    const auto crash_after = [&](const std::string& name, const std::function<void(pid_t)>& end) -> mep::crash_event
+    {
+        const auto process = spawn_plugin_process(name, executable, "/tmp/millennium-child-test-" + std::to_string(getpid()) + ".sock", nlohmann::json::object());
+        require(process != nullptr, "Host did not start");
+        end(process->pid());
+        for (int i = 0; i < 100; ++i) {
+            std::this_thread::sleep_for(50ms);
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!crashes.empty() && crashes.back().plugin_name == name) return crashes.back();
+        }
+        throw std::runtime_error("A crash was not reported");
+    };
+
+    const auto killed = crash_after("killed", [](pid_t pid) { kill(pid, SIGKILL); });
+    require(killed.signaled && killed.exit_code == SIGKILL, "A killed host was not reported with its signal");
+
+    // SIGUSR2 makes the host exit with status 1, the same number as SIGHUP.
+    const auto exited = crash_after("exited", [](pid_t pid) { kill(pid, SIGUSR2); });
+    require(!exited.signaled && exited.exit_code == 1, "An exit status was reported as a signal");
+
+    mep::crash_event_bus::instance().remove_listener(listener);
+    require(crashes.size() == 2, "A crash was reported more than once");
+}
+
 int main(int argc, char** argv)
 {
     const rlimit no_core{0, 0};
     setrlimit(RLIMIT_CORE, &no_core);
     if (argc == 3 && std::string(argv[1]) == "--child") return run_child(argv[2]);
+    if (argc == 2 && std::string(argv[1]).ends_with(".sock")) return run_host(argv[1]);
     try {
         require(argc == 2, "Expected a test mode");
         const std::string mode(argv[1]);
-        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn", "Unknown mode");
-        run_parent(std::filesystem::absolute(argv[0]).string(), mode);
+        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "crash-status", "Unknown mode");
+        const std::string executable = std::filesystem::absolute(argv[0]).string();
+        if (mode == "crash-status") run_crash_status(executable);
+        else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

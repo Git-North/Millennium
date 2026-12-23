@@ -1,0 +1,74 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "head/entry_point.h"
+#include "mep/crash_event_bus.h"
+#include "millennium/environment.h"
+#include "millennium/millennium_updater.h"
+#include "millennium/plugin_loader.h"
+#include "millennium/plugin_manager.h"
+
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory>
+#include <string>
+
+// Millennium's folders for the loader tests, made on first use and shared by them, as the config is read only once.
+static const std::filesystem::path& test_home()
+{
+    static const auto home = []
+    {
+        auto path = std::filesystem::path(platform::environment::get("HOME")) / "loader-tests";
+        std::filesystem::remove_all(path);
+        for (const auto& [name, folder] : { std::pair{ "MILLENNIUM__CONFIG_PATH", "config" }, { "MILLENNIUM__PLUGINS_PATH", "plugins" }, { "MILLENNIUM__LOGS_PATH", "logs" } }) {
+            std::filesystem::create_directories(path / folder);
+            platform::environment::set(name, (path / folder).string());
+        }
+        // No update check, so the tests need no network.
+        std::ofstream(path / "config" / "config.json") << R"({ "general": { "checkForPluginAndThemeUpdates": false } })";
+        return path;
+    }();
+    return home;
+}
+
+static void write_plugin(const std::string& name)
+{
+    const auto folder = test_home() / "plugins" / name;
+    std::filesystem::create_directories(folder / "backend");
+    std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua" }})", name);
+    std::ofstream(folder / "backend" / "main.lua") << "return {}";
+}
+
+// The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.
+TEST_CASE("the frontend is told whether a crash was a signal", "[plugin_loading]")
+{
+    write_plugin("killed");
+    write_plugin("exited");
+    auto& bus = mep::crash_event_bus::instance();
+    bus.notify({ "killed", 9, "", {}, true });
+    bus.notify({ "exited", 1, "" });
+
+    auto loader = std::make_shared<plugin_loader>(std::make_shared<plugin_manager>(), std::make_shared<millennium_updater>());
+    const auto backend = loader->get_millennium_backend();
+    const auto check = [](const builtin_payload& crashes)
+    {
+        REQUIRE(crashes.size() == 2);
+        for (const auto& crash : crashes) {
+            const bool killed = crash.at("plugin") == "killed";
+            CHECK(crash.at("signaled") == killed);
+            CHECK(crash.at("exitCode") == (killed ? 9 : 1));
+        }
+    };
+    check(backend->ipc_message_hdlr("Core_GetPendingCrashes", {}));
+    check(backend->ipc_message_hdlr("Core_GetStartConfig", {}).at("pendingCrashes"));
+
+    builtin_payload listed = builtin_payload::array();
+    for (const auto& plugin : backend->ipc_message_hdlr("Core_FindAllPlugins", {})) {
+        if (!plugin.at("crash").is_null()) listed.push_back(plugin.at("crash"));
+    }
+    check(listed);
+
+    bus.acknowledge_crash("killed");
+    bus.acknowledge_crash("exited");
+    loader->shutdown();
+}
