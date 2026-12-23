@@ -38,6 +38,7 @@
 #include "millennium/filesystem.h"
 #include "millennium/logger.h"
 #include "millennium/auth.h"
+#include "shared/crash_timestamp.h"
 
 #include <format>
 #include <fstream>
@@ -372,10 +373,6 @@ std::string get_crash_dump_dir(const std::string& plugin_name)
     }
 #endif
 
-    char timestamp[64];
-    time_t now = std::time(nullptr);
-    std::strftime(timestamp, sizeof(timestamp), "%Y%m%d-%H%M%S", std::localtime(&now));
-
-    return (base / (plugin_name + "-" + timestamp)).string();
+    return (base / (plugin_name + "-" + format_crash_timestamp())).string();
 }
 } // namespace platform

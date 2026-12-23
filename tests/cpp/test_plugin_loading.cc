@@ -2,8 +2,10 @@
 
 #include "head/entry_point.h"
 #include "head/plugin_mgr.h"
+#include "head/webkit.h"
 #include "mep/crash_event_bus.h"
 #include "millennium/environment.h"
+#include "millennium/http_hooks.h"
 #include "millennium/life_cycle.h"
 #include "millennium/millennium_updater.h"
 #include "millennium/plugin_loader.h"
@@ -21,6 +23,42 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
+
+#ifdef __APPLE__ // the hook list holds std::regex, which can't be freed here on Linux: Millennium has its own C++ runtime there
+// Plugins call add_browser_css/js, each on its own IPC thread. Without a lock the registry
+// loses hooks or corrupts its memory.
+TEST_CASE("browser hooks added by several plugins at once are all registered", "[plugin_loading]")
+{
+    constexpr size_t plugin_count = 8, hooks_per_plugin = 500;
+    auto plugins = std::make_shared<plugin_manager>();
+    auto network = std::make_shared<network_hook_ctl>(plugins);
+    head::theme_webkit_mgr hooks(plugins, network);
+
+    std::vector<std::vector<unsigned long long>> ids(plugin_count);
+    {
+        std::vector<std::jthread> threads;
+        for (auto& own_ids : ids) {
+            threads.emplace_back([&]
+            {
+                for (size_t i = 0; i < hooks_per_plugin; ++i) {
+                    own_ids.push_back(hooks.add_browser_hook("test.css", "a"));
+                }
+            });
+        }
+    }
+
+    CHECK(network->get_hook_list().size() == plugin_count * hooks_per_plugin);
+    size_t removed = 0;
+    for (const auto& own_ids : ids) {
+        for (const auto id : own_ids) {
+            removed += hooks.remove_browser_hook(id);
+        }
+    }
+    CHECK(removed == plugin_count * hooks_per_plugin);
+    CHECK(network->get_hook_list().empty());
+}
+#endif
 
 // Millennium's folders for the loader tests, made on first use and shared by them, as the config is read only once.
 static const std::filesystem::path& test_home()
@@ -181,6 +219,31 @@ TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend
 
     loader->shutdown();
     plugins->set_plugin_enabled("twin", false);
+}
+
+// A socket path holds about 100 characters, so the end of a long plugin name is cut off.
+TEST_CASE("plugins with long, similar names both start", "[plugin_loading]")
+{
+    const std::string first = std::string(110, 'n') + "-1", second = std::string(110, 'n') + "-2";
+    auto plugins = std::make_shared<plugin_manager>();
+    for (const auto& name : { first, second }) {
+        write_plugin(name, "return {}");
+        plugins->set_plugin_enabled(name, true);
+    }
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+    CHECK(loader->get_backend_manager()->is_any_backend_running(first));
+    CHECK(loader->get_backend_manager()->is_any_backend_running(second));
+
+    loader->shutdown();
+    for (const auto& name : { first, second }) plugins->set_plugin_enabled(name, false);
+
+    size_t left_behind = 0;
+    for (const auto& file : std::filesystem::directory_iterator("/tmp")) {
+        left_behind += file.path().filename().string().starts_with(std::format("millennium-plugin-{}-", getpid()));
+    }
+    CHECK(left_behind == 0);
 }
 
 // The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.

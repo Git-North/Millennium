@@ -38,12 +38,15 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <windows.h>
 #endif
 
 #include <nlohmann/json.hpp>
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -194,6 +197,18 @@ inline void close_fd(socket_fd fd)
 #endif
 }
 
+/** Joins a thread that reads from `fd`, after shutdown(fd) and before `fd` is closed. */
+inline void join_reader([[maybe_unused]] socket_fd fd, std::thread& reader)
+{
+#ifdef _WIN32
+    /* On Windows shutdown() doesn't wake a recv() that already waits on a unix socket, so cancel it. Repeated,
+       because the reader may only be about to call recv(). */
+    while (::WaitForSingleObject(reader.native_handle(), 10) == WAIT_TIMEOUT)
+        ::CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
+#endif
+    reader.join();
+}
+
 #ifdef _WIN32
 using poll_fd_t = WSAPOLLFD;
 inline int sys_poll(WSAPOLLFD* fds, ULONG n, int ms)
@@ -202,9 +217,15 @@ inline int sys_poll(WSAPOLLFD* fds, ULONG n, int ms)
 }
 #else
 using poll_fd_t = struct pollfd;
+/** Retries when a signal interrupts it: SA_RESTART never covers poll(), and on Linux the plugin host gets
+ *  its parent-death signal (SIGHUP) whenever the Steam thread that forked it exits, with Steam still running. */
 inline int sys_poll(struct pollfd* fds, nfds_t n, int ms)
 {
-    return ::poll(fds, n, ms);
+    int ready;
+    do {
+        ready = ::poll(fds, n, ms);
+    } while (ready < 0 && errno == EINTR);
+    return ready;
 }
 #endif
 

@@ -34,7 +34,9 @@
 #include "millennium/win32_text.h"
 #include "mep/crash_event_bus.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <future>
@@ -139,13 +141,13 @@ PluginProcess::~PluginProcess()
 #else
         ::shutdown(m_client_fd, SHUT_RDWR);
 #endif
-        plugin_ipc::close_fd(m_client_fd);
-        m_client_fd = plugin_ipc::INVALID_FD;
     }
 
-    if (m_reader_thread.joinable()) {
-        m_reader_thread.join();
-    }
+    /* Close the socket only once the reader is done with it: a backend starting at the same time can get the
+       same descriptor number, and the reader would take its messages. */
+    if (m_reader_thread.joinable()) plugin_ipc::join_reader(m_client_fd, m_reader_thread);
+    if (m_client_fd != plugin_ipc::INVALID_FD) plugin_ipc::close_fd(m_client_fd);
+    m_client_fd = plugin_ipc::INVALID_FD;
 
     /* clean up the socket file so we don't leak temp entries */
     remove_socket_file(m_socket_path);
@@ -580,6 +582,16 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
         return nullptr;
     }
 
+    /* Removes the socket file if the start fails; later PluginProcess does. sun_path, as a long path was cut off. */
+    struct socket_file
+    {
+        const char* path;
+        ~socket_file()
+        {
+            if (path) remove_socket_file(path);
+        }
+    } bound{ addr.sun_path };
+
     if (::listen(server_fd, 1) < 0) {
         LOG_ERROR("[spawn] listen() failed for plugin '{}'", plugin_name);
         plugin_ipc::close_fd(server_fd);
@@ -659,18 +671,26 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     }
 #endif
 
-    /* wait for the child to connect back (10s timeout via select, not SO_RCVTIMEO —
+    /* wait for the child to connect back (10s timeout via select or poll, not SO_RCVTIMEO —
        SO_RCVTIMEO on a listening socket is inherited by accepted sockets on Windows,
        which would silently timeout all recv() calls on the IPC channel) */
     {
+#ifdef _WIN32
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(server_fd, &fds);
         struct timeval tv = { 10, 0 };
-#ifdef _WIN32
-        int ready = ::select(0, &fds, nullptr, nullptr, &tv);
+        const int ready = ::select(0, &fds, nullptr, nullptr, &tv);
 #else
-        int ready = ::select(static_cast<int>(server_fd) + 1, &fds, nullptr, nullptr, &tv);
+        /* not select(), which can't handle descriptors above FD_SETSIZE, and Steam may have that many open */
+        struct pollfd fds = { server_fd, POLLIN, 0 };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        int ready;
+        do {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            ready = ::poll(&fds, 1, std::max(0, static_cast<int>(left.count())));
+            /* a signal, such as SIGCHLD when another plugin exits, is not a failed connection */
+        } while (ready < 0 && errno == EINTR);
 #endif
         if (ready <= 0) {
             LOG_ERROR("[spawn] accept() timed out waiting for plugin '{}' to connect", plugin_name);
@@ -713,7 +733,8 @@ if (client_fd >= 0) ::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
         return nullptr;
     }
 
-    auto process = std::make_unique<PluginProcess>(plugin_name, socket_path, client_fd, child_pid, std::move(handler));
+    auto process = std::make_unique<PluginProcess>(plugin_name, addr.sun_path, client_fd, child_pid, std::move(handler));
+    bound.path = nullptr;
 
 #ifdef _WIN32
     process->m_process_handle = hProcess;

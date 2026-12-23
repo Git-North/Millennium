@@ -1,6 +1,7 @@
 set(TEST_SOURCES
   ffi_recorder_test.cc
   test_encoding.cc
+  test_crash_timestamp.cc
   test_target_url.cc
   test_sdk_ready.cc
   plugin_deps_test.cc
@@ -37,6 +38,7 @@ if(UNIX)
   add_subdirectory(logger_concurrency)
   add_subdirectory(child_shutdown)
 endif()
+add_subdirectory(reader_shutdown)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(Threads REQUIRED)
@@ -80,7 +82,7 @@ if(UNIX AND MILLENNIUM_BUILD_MAIN)
     # std::regex and the like, which crashes.
     target_link_options(millennium_plugin_loading_tests PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/no_exports.map")
   endif()
-  # One of the tests starts a plugin in the real host.
+  # One of the tests starts plugins in the real host.
   add_dependencies(millennium_plugin_loading_tests ${MILLENNIUM_RTB_NAME})
   add_test(NAME millennium_plugin_loading_tests COMMAND millennium_plugin_loading_tests)
   # Keeps the tests away from the user's own plugins and config.

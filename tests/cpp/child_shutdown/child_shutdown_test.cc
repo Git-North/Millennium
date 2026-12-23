@@ -1,8 +1,10 @@
 #include "mep/crash_event_bus.h"
 #include "millennium/child_process.h"
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -10,6 +12,7 @@
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -117,11 +120,18 @@ static void run_parent(const std::string& executable, const std::string& mode)
     }
 }
 
+static void ignore_signal(int) {}
+
 // Stands in for the plugin host when spawn_plugin_process() starts this executable with a socket path.
 static int run_host(const std::string& socket_path)
 {
-    alarm(10);
+    alarm(20);
+    struct sigaction action{};
+    action.sa_handler = ignore_signal;
+    action.sa_flags = SA_RESTART; // as the real host installs it for its parent-death signal
+    sigaction(SIGHUP, &action, nullptr);
     signal(SIGUSR2, [](int) { _exit(1); });
+    if (socket_path.find("connect-late") != std::string::npos) std::this_thread::sleep_for(600ms);
 
     const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     sockaddr_un address{};
@@ -130,10 +140,48 @@ static int run_host(const std::string& socket_path)
     if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) return 2;
 
     for (;;) {
+        pollfd poll_fd{fd, POLLIN, 0};
+        if (plugin_ipc::sys_poll(&poll_fd, 1, -1) < 0) return 3;
         nlohmann::json request;
         if (!plugin_ipc::read_msg(fd, request)) return 0;
         plugin_ipc::write_msg(fd, {{"type", plugin_ipc::TYPE_RESPONSE}, {"id", request.at("id")}, {"result", {{"ok", true}}}});
     }
+}
+
+static std::string test_socket_path(const std::string& behaviour = "")
+{
+    return "/tmp/millennium-child-test-" + std::to_string(getpid()) + behaviour + ".sock";
+}
+
+// On Linux a host gets its parent-death signal when the thread that started it ends, which must not end a host
+// whose Steam is still running.
+static void run_loader_thread_exit(const std::string& executable)
+{
+    std::unique_ptr<PluginProcess> process;
+    std::thread([&] { process = spawn_plugin_process("signal-test", executable, test_socket_path(), nlohmann::json::object()); }).join();
+    require(process != nullptr, "Host did not start");
+    std::this_thread::sleep_for(200ms);
+    // Elsewhere no such signal exists, so send one to check the same handling.
+    kill(process->pid(), SIGHUP);
+    std::this_thread::sleep_for(200ms);
+    require(process->call(plugin_ipc::parent_method::GET_METRICS, nullptr, 2s).value("ok", false), "Host stopped answering");
+    process->shutdown();
+}
+
+// Steam can have more files open than select() supports; a plugin must still start then.
+static void run_many_open_files(const std::string& executable)
+{
+    rlimit limit{};
+    require(getrlimit(RLIMIT_NOFILE, &limit) == 0, "getrlimit failed");
+    limit.rlim_cur = limit.rlim_max == RLIM_INFINITY ? 4096 : std::min<rlim_t>(4096, limit.rlim_max);
+    require(setrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur > FD_SETSIZE + 100, "Could not raise the open file limit");
+    for (int fd = 0; fd < FD_SETSIZE + 10;) {
+        fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        require(fd >= 0, "Could not open enough files");
+    }
+    const auto process = spawn_plugin_process("many-files", executable, test_socket_path(), nlohmann::json::object());
+    require(process != nullptr, "Host did not start with many files open");
+    process->shutdown();
 }
 
 // The crash dialog reads exit_code as a signal only when signaled is set, so both must match how the host ended.
@@ -148,7 +196,7 @@ static void run_crash_status(const std::string& executable)
     });
     const auto crash_after = [&](const std::string& name, const std::function<void(pid_t)>& end) -> mep::crash_event
     {
-        const auto process = spawn_plugin_process(name, executable, "/tmp/millennium-child-test-" + std::to_string(getpid()) + ".sock", nlohmann::json::object());
+        const auto process = spawn_plugin_process(name, executable, test_socket_path(), nlohmann::json::object());
         require(process != nullptr, "Host did not start");
         end(process->pid());
         for (int i = 0; i < 100; ++i) {
@@ -170,6 +218,27 @@ static void run_crash_status(const std::string& executable)
     require(crashes.size() == 2, "A crash was reported more than once");
 }
 
+// Other plugins exiting send SIGCHLD to Steam while this one connects; that must not fail its start.
+static void run_signal_during_connect(const std::string& executable)
+{
+    struct sigaction action{};
+    action.sa_handler = ignore_signal;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &action, nullptr);
+    const pthread_t starter = pthread_self();
+    std::thread sender([starter]
+    {
+        for (int i = 0; i < 4; ++i) {
+            std::this_thread::sleep_for(100ms);
+            pthread_kill(starter, SIGUSR1);
+        }
+    });
+    const auto process = spawn_plugin_process("signal-test", executable, test_socket_path("-connect-late"), nlohmann::json::object());
+    sender.join();
+    require(process != nullptr, "A signal made the start fail");
+    process->shutdown();
+}
+
 int main(int argc, char** argv)
 {
     const rlimit no_core{0, 0};
@@ -179,9 +248,14 @@ int main(int argc, char** argv)
     try {
         require(argc == 2, "Expected a test mode");
         const std::string mode(argv[1]);
-        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "crash-status", "Unknown mode");
+        require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "crash-status" ||
+                    mode == "signal-during-connect" || mode == "many-open-files" || mode == "loader-thread-exit",
+                "Unknown mode");
         const std::string executable = std::filesystem::absolute(argv[0]).string();
         if (mode == "crash-status") run_crash_status(executable);
+        else if (mode == "signal-during-connect") run_signal_during_connect(executable);
+        else if (mode == "many-open-files") run_many_open_files(executable);
+        else if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
         else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
