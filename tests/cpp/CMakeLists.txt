@@ -37,6 +37,7 @@ if(UNIX)
   add_subdirectory(logger_concurrency)
   add_subdirectory(child_shutdown)
 endif()
+add_subdirectory(reader_shutdown)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(Threads REQUIRED)

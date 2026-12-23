@@ -139,13 +139,13 @@ PluginProcess::~PluginProcess()
 #else
         ::shutdown(m_client_fd, SHUT_RDWR);
 #endif
-        plugin_ipc::close_fd(m_client_fd);
-        m_client_fd = plugin_ipc::INVALID_FD;
     }
 
-    if (m_reader_thread.joinable()) {
-        m_reader_thread.join();
-    }
+    /* Close the socket only once the reader is done with it: a backend starting at the same time can get the
+       same descriptor number, and the reader would take its messages. */
+    if (m_reader_thread.joinable()) plugin_ipc::join_reader(m_client_fd, m_reader_thread);
+    if (m_client_fd != plugin_ipc::INVALID_FD) plugin_ipc::close_fd(m_client_fd);
+    m_client_fd = plugin_ipc::INVALID_FD;
 
     /* clean up the socket file so we don't leak temp entries */
     remove_socket_file(m_socket_path);

@@ -38,12 +38,14 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <windows.h>
 #endif
 
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -192,6 +194,18 @@ inline void close_fd(socket_fd fd)
 #else
     ::close(fd);
 #endif
+}
+
+/** Joins a thread that reads from `fd`, after shutdown(fd) and before `fd` is closed. */
+inline void join_reader([[maybe_unused]] socket_fd fd, std::thread& reader)
+{
+#ifdef _WIN32
+    /* On Windows shutdown() doesn't wake a recv() that already waits on a unix socket, so cancel it. Repeated,
+       because the reader may only be about to call recv(). */
+    while (::WaitForSingleObject(reader.native_handle(), 10) == WAIT_TIMEOUT)
+        ::CancelIoEx(reinterpret_cast<HANDLE>(fd), nullptr);
+#endif
+    reader.join();
 }
 
 #ifdef _WIN32
