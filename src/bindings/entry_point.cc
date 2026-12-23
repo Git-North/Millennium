@@ -221,6 +221,7 @@ builtin_payload head::millennium_backend::Core_GetStartConfig(const builtin_payl
                 { "plugin",       ev.plugin_name         },
                 { "displayName",  display_name           },
                 { "exitCode",     (uint32_t)ev.exit_code },
+                { "signaled",     ev.signaled            },
                 { "crashDumpDir", ev.crash_dump_dir      }
             });
         }
@@ -750,6 +751,7 @@ builtin_payload head::millennium_backend::Core_GetPendingCrashes(const builtin_p
             { "plugin",       ev.plugin_name         },
             { "displayName",  display_name           },
             { "exitCode",     (uint32_t)ev.exit_code },
+            { "signaled",     ev.signaled            },
             { "crashDumpDir", ev.crash_dump_dir      }
         });
     }

@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "head/entry_point.h"
 #include "head/plugin_mgr.h"
+#include "mep/crash_event_bus.h"
 #include "millennium/environment.h"
 #include "millennium/life_cycle.h"
 #include "millennium/millennium_updater.h"
@@ -179,4 +181,38 @@ TEST_CASE("a plugin installed twice starts once and doesn't hold up the frontend
 
     loader->shutdown();
     plugins->set_plugin_enabled("twin", false);
+}
+
+// The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.
+TEST_CASE("the frontend is told whether a crash was a signal", "[plugin_loading]")
+{
+    write_plugin("killed", "return {}");
+    write_plugin("exited", "return {}");
+    auto& bus = mep::crash_event_bus::instance();
+    bus.notify({ "killed", 9, "", {}, true });
+    bus.notify({ "exited", 1, "" });
+
+    auto loader = std::make_shared<plugin_loader>(std::make_shared<plugin_manager>(), std::make_shared<millennium_updater>());
+    const auto backend = loader->get_millennium_backend();
+    const auto check = [](const builtin_payload& crashes)
+    {
+        REQUIRE(crashes.size() == 2);
+        for (const auto& crash : crashes) {
+            const bool killed = crash.at("plugin") == "killed";
+            CHECK(crash.at("signaled") == killed);
+            CHECK(crash.at("exitCode") == (killed ? 9 : 1));
+        }
+    };
+    check(backend->ipc_message_hdlr("Core_GetPendingCrashes", {}));
+    check(backend->ipc_message_hdlr("Core_GetStartConfig", {}).at("pendingCrashes"));
+
+    builtin_payload listed = builtin_payload::array();
+    for (const auto& plugin : backend->ipc_message_hdlr("Core_FindAllPlugins", {})) {
+        if (!plugin.at("crash").is_null()) listed.push_back(plugin.at("crash"));
+    }
+    check(listed);
+
+    bus.acknowledge_crash("killed");
+    bus.acknowledge_crash("exited");
+    loader->shutdown();
 }

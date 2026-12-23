@@ -59,6 +59,7 @@ nlohmann::json head::Plugins::FindAllPlugins(std::shared_ptr<plugin_manager> plu
                     { "plugin",       crash.plugin_name         },
                     { "displayName",  display                   },
                     { "exitCode",     (uint32_t)crash.exit_code },
+                    { "signaled",     crash.signaled            },
                     { "crashDumpDir", crash.crash_dump_dir      }
                 };
                 break;
