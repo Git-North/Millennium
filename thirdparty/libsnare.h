@@ -358,21 +358,24 @@ struct snare_jmp_rel {
 #pragma pack(pop)
 #endif
 
+#if defined SNARE_LINUX || defined SNARE_MACOS
+/* sets the protection of every page that [address, address + size) touches.
+ * code can start near the end of a page and continue on the next one. */
+static int snare_protect(void *address, size_t size, int prot) {
+  uintptr_t offset = (uintptr_t)address % (uintptr_t)sysconf(_SC_PAGESIZE);
+  return mprotect((uint8_t *)address - offset, size + offset, prot);
+}
+#endif
+
 static void *snare_unprotect(void *address, size_t size) {
 #if defined SNARE_LINUX || defined SNARE_MACOS
-  long pagesize;
-  pagesize = sysconf(_SC_PAGESIZE);
-  address = (void *)((long)address & ~(pagesize - 1));
-  if (mprotect(address, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+  if (snare_protect(address, size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
     return NULL;
   return address;
 #elif defined SNARE_WINDOWS
+  /* changes every page that contains one of these bytes */
   DWORD old_protect;
-  MEMORY_BASIC_INFORMATION mbi;
-  if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0)
-    return NULL;
-  if (VirtualProtect(mbi.BaseAddress, size, PAGE_EXECUTE_READWRITE,
-                     &old_protect) == 0)
+  if (VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &old_protect) == 0)
     return NULL;
   return address;
 #endif
@@ -862,10 +865,8 @@ static size_t snare_make_trampoline(uint8_t *trampoline, uint8_t *src,
   (void)near_allocated;
   memcpy(trampoline, src, JMP_INSN_LEN);
   orig_size = JMP_INSN_LEN;
-  if (hook) {
+  if (hook)
     hook->orig_size = orig_size;
-    hook->n_ips = 0;
-  }
   return orig_size +
          snare_make_rel_jmp(trampoline, src + JMP_INSN_LEN, orig_size);
 #endif
