@@ -10,6 +10,7 @@
 #include "millennium/plugin_loader.h"
 #include "millennium/plugin_manager.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -18,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 
 // Plugins call add_browser_css/js from on_load, each on its own IPC thread. Without a lock the
 // registry loses hooks or corrupts its memory.
@@ -89,9 +91,9 @@ static const std::filesystem::path& test_home()
     return home;
 }
 
-static void write_plugin(const std::string& name, const std::string& main_lua)
+static void write_plugin(const std::string& name, const std::string& main_lua, const std::string& folder_name = "")
 {
-    const auto folder = test_home() / "plugins" / name;
+    const auto folder = test_home() / "plugins" / (folder_name.empty() ? name : folder_name);
     std::filesystem::create_directories(folder / "backend");
     std::ofstream(folder / "plugin.json") << std::format(R"({{ "name": "{0}", "description": "", "common_name": "{0}", "backendType": "lua" }})", name);
     std::ofstream(folder / "backend" / "main.lua") << main_lua;
@@ -140,6 +142,81 @@ return {{
 
     loader->shutdown();
     plugins->set_plugin_enabled("slow", false);
+}
+
+// Adds `name` to a file when it starts, then takes a while, so that plugins started side by side overlap.
+static std::string plugin_that_reports_its_start(const std::filesystem::path& starts, const std::string& name)
+{
+    return std::format(R"(
+local millennium = require("millennium")
+local utils = require("utils")
+return {{
+    on_load = function()
+        local file = assert(io.open("{}", "a"))
+        file:write("{}\n")
+        file:close()
+        utils.sleep(300)
+        millennium.ready()
+    end,
+}}
+)", starts.string(), name);
+}
+
+static std::vector<std::string> started_plugins(const std::filesystem::path& starts)
+{
+    std::vector<std::string> names;
+    std::ifstream file(starts);
+    for (std::string line; std::getline(file, line);) names.push_back(line);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// An old copy of a plugin next to the new one. Starting both at once would make them share one socket path.
+TEST_CASE("two plugins with the same name start one backend", "[plugin_loading]")
+{
+    const auto starts = test_home() / "twin-starts";
+    write_plugin("twin", plugin_that_reports_its_start(starts, "twin"), "twin-old");
+    write_plugin("twin", plugin_that_reports_its_start(starts, "twin"), "twin-new");
+    auto plugins = std::make_shared<plugin_manager>();
+    plugins->set_plugin_enabled("twin", true);
+    REQUIRE(plugins->get_enabled_backends().size() == 2);
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+    loader->set_plugin_enable("twin", true, false); // returns once the plugin has settled
+    CHECK(loader->get_backend_manager()->is_any_backend_running("twin"));
+    CHECK(started_plugins(starts) == std::vector<std::string>{ "twin" });
+
+    loader->shutdown();
+    plugins->set_plugin_enabled("twin", false);
+}
+
+// A socket path holds about 100 characters, so the end of a long plugin name is cut off.
+TEST_CASE("plugins with long, similar names both start", "[plugin_loading]")
+{
+    const auto starts = test_home() / "long-starts";
+    const std::string first = std::string(110, 'n') + "-1", second = std::string(110, 'n') + "-2";
+    auto plugins = std::make_shared<plugin_manager>();
+    for (const auto& name : { first, second }) {
+        write_plugin(name, plugin_that_reports_its_start(starts, name));
+        plugins->set_plugin_enabled(name, true);
+    }
+
+    auto loader = std::make_shared<plugin_loader>(plugins, std::make_shared<millennium_updater>());
+    loader->start_plugin_backends();
+    loader->set_plugin_enable(first, true, false); // returns once both have settled
+    CHECK(loader->get_backend_manager()->is_any_backend_running(first));
+    CHECK(loader->get_backend_manager()->is_any_backend_running(second));
+    CHECK(started_plugins(starts) == std::vector<std::string>{ first, second });
+
+    loader->shutdown();
+    for (const auto& name : { first, second }) plugins->set_plugin_enabled(name, false);
+
+    size_t left_behind = 0;
+    for (const auto& file : std::filesystem::directory_iterator("/tmp")) {
+        left_behind += file.path().filename().string().starts_with(std::format("millennium-plugin-{}-", getpid()));
+    }
+    CHECK(left_behind == 0);
 }
 
 // The crash dialog labels exit_code as a signal only if this flag reaches it, by whichever call it asks through.

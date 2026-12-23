@@ -1,15 +1,18 @@
 #include "mep/crash_event_bus.h"
 #include "millennium/child_process.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <iostream>
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -176,6 +179,22 @@ static void run_exit_early(const std::string& executable)
     }
 }
 
+// Steam can have more files open than select() supports; a plugin must still start then.
+static void run_many_open_files(const std::string& executable)
+{
+    rlimit limit{};
+    require(getrlimit(RLIMIT_NOFILE, &limit) == 0, "getrlimit failed");
+    limit.rlim_cur = limit.rlim_max == RLIM_INFINITY ? 4096 : std::min<rlim_t>(4096, limit.rlim_max);
+    require(setrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur > FD_SETSIZE + 100, "Could not raise the open file limit");
+    for (int fd = 0; fd < FD_SETSIZE + 10;) {
+        fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        require(fd >= 0, "Could not open enough files");
+    }
+    const auto process = spawn_plugin_process("many-files", executable, test_socket_path(), nlohmann::json::object());
+    require(process != nullptr, "Host did not start with many files open");
+    process->shutdown();
+}
+
 // The crash dialog reads exit_code as a signal only when signaled is set, so both must match how the host ended.
 static void run_crash_status(const std::string& executable)
 {
@@ -290,7 +309,7 @@ int main(int argc, char** argv)
         const std::string mode(argv[1]);
         require(mode == "zombie" || mode == "reaped" || mode == "sigterm" || mode == "stubborn" || mode == "loader-thread-exit" || mode == "cancel" ||
                     mode == "cancel-before-connect" || mode == "exit-early" || mode == "signal-during-connect" ||
-                    mode == "crash-status",
+                    mode == "crash-status" || mode == "many-open-files",
                 "Unknown mode");
         const std::string executable = std::filesystem::absolute(argv[0]).string();
         if (mode == "loader-thread-exit") run_loader_thread_exit(executable);
@@ -299,6 +318,7 @@ int main(int argc, char** argv)
         else if (mode == "exit-early") run_exit_early(executable);
         else if (mode == "signal-during-connect") run_signal_during_connect(executable);
         else if (mode == "crash-status") run_crash_status(executable);
+        else if (mode == "many-open-files") run_many_open_files(executable);
         else run_parent(executable, mode);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

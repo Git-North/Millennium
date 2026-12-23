@@ -602,6 +602,16 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
         return nullptr;
     }
 
+    /* Removes the socket file if the start fails; later PluginProcess does. sun_path, as a long path was cut off. */
+    struct socket_file
+    {
+        const char* path;
+        ~socket_file()
+        {
+            if (path) ::unlink(path);
+        }
+    } bound{ addr.sun_path };
+
     if (::listen(server_fd, 1) < 0) {
         LOG_ERROR("[spawn] listen() failed for plugin '{}'", plugin_name);
         plugin_ipc::close_fd(server_fd);
@@ -684,22 +694,24 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
     }
 #endif
 
-    /* wait for the child to connect back (10s timeout via select, not SO_RCVTIMEO —
+    /* wait for the child to connect back (10s timeout via select or poll, not SO_RCVTIMEO —
        SO_RCVTIMEO on a listening socket is inherited by accepted sockets on Windows,
        which would silently timeout all recv() calls on the IPC channel) */
     {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         int ready = 0;
         while (ready == 0 && !is_cancelled() && std::chrono::steady_clock::now() < deadline) {
+#ifdef _WIN32
             /* select() may change both, so set them up again for every step */
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(server_fd, &fds);
             struct timeval tv = { 0, static_cast<decltype(timeval::tv_usec)>(std::chrono::microseconds(poll_step).count()) };
-#ifdef _WIN32
             ready = ::select(0, &fds, nullptr, nullptr, &tv);
 #else
-            ready = ::select(static_cast<int>(server_fd) + 1, &fds, nullptr, nullptr, &tv);
+            /* not select(), which can't handle descriptors above FD_SETSIZE, and Steam may have that many open */
+            struct pollfd fds = { server_fd, POLLIN, 0 };
+            ready = ::poll(&fds, 1, static_cast<int>(poll_step.count()));
             /* a signal, such as SIGCHLD when another plugin exits, is not a failed connection */
             if (ready < 0 && errno == EINTR) ready = 0;
 #endif
@@ -747,7 +759,8 @@ std::unique_ptr<PluginProcess> spawn_plugin_process(const std::string& plugin_na
         return nullptr;
     }
 
-    auto process = std::make_unique<PluginProcess>(plugin_name, socket_path, client_fd, child_pid, std::move(handler));
+    auto process = std::make_unique<PluginProcess>(plugin_name, addr.sun_path, client_fd, child_pid, std::move(handler));
+    bound.path = nullptr;
 
 #ifdef _WIN32
     process->m_process_handle = hProcess;

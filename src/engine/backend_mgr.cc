@@ -37,6 +37,7 @@
 #include "instrumentation/patch_registry.h"
 #include "mep/patch_update_notifier.h"
 
+#include <atomic>
 #include <format>
 #include <thread>
 #include <vector>
@@ -62,14 +63,18 @@ static std::string get_lua_host_exe()
 #endif
 }
 
+/** The number keeps paths apart when several backends start at once: a long name is cut off at the end, and some
+ *  file systems ignore case. */
 static std::string get_socket_path(const std::string& pluginName)
 {
+    static std::atomic<unsigned> count{ 0 };
+    const unsigned number = ++count;
 #ifdef _WIN32
     const char* tmp = std::getenv("TEMP");
     if (!tmp) tmp = "C:\\Windows\\Temp";
-    return std::format("{}\\millennium-plugin-{}-{}.sock", tmp, GetCurrentProcessId(), pluginName);
+    return std::format("{}\\millennium-plugin-{}-{}-{}.sock", tmp, GetCurrentProcessId(), number, pluginName);
 #else
-    return std::format("/tmp/millennium-plugin-{}-{}.sock", getpid(), pluginName);
+    return std::format("/tmp/millennium-plugin-{}-{}-{}.sock", getpid(), number, pluginName);
 #endif
 }
 
