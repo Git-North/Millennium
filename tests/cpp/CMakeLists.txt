@@ -34,6 +34,7 @@ if(UNIX)
   add_subdirectory(logger_concurrency)
   add_subdirectory(child_shutdown)
 endif()
+add_subdirectory(reader_shutdown)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (MILLENNIUM_LINUX_X64 OR MILLENNIUM_NIX_64BIT))
   add_subdirectory(linux_rt3)

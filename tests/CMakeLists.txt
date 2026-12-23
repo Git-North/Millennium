@@ -62,6 +62,7 @@ if(MILLENNIUM_RUN_TESTS_ON_BUILD)
         endif()
     endif()
 
+    list(APPEND _run_tests_deps millennium_reader_shutdown_tests)
     add_custom_target(run_all_tests ALL
     COMMAND ${CMAKE_COMMAND}
       -D "CTEST=${CMAKE_CTEST_COMMAND}"
