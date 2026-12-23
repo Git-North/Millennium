@@ -17,8 +17,8 @@ cur="$runtime/current"
 
 payload="$work/payload"
 steam="$work/Steam.AppBundle/Steam/Contents/MacOS/steam_osx"
-helper="$work/Helper"
-mkdir -p "$payload" "${steam%/*}"
+helper="$work/Steam Helper.app/Contents/MacOS/Steam Helper"
+mkdir -p "$payload" "${steam%/*}" "${helper%/*}"
 cp "$build"/millennium "$build"/libmillennium_bootstrap.dylib "$build"/libmillennium_child_hook.dylib "$build"/libmillennium_luavm_* "$payload/"
 "${cc[@]}" -o "$steam" "$(dirname "$0")/runtime_fixture.c"
 cp "$steam" "$helper"
@@ -54,6 +54,57 @@ done
 inserts="$inserts:$payload/libmillennium_hhx64.dylib"
 reply=$(DYLD_INSERT_LIBRARIES="$inserts" "$steam" "$cur/libmillennium_bootstrap.dylib" "$helper" <<< "")
 test "$reply" = "$(printf '%s\n' "$hook:$inserts" "$inserts" "$hhx64")"
+
+# A library dyld inserted at launch that then removed itself from the variable
+# reaches only Steam Helper processes: the child hook relaunches the helper with
+# it. Another child, and an arm64e one that dyld would kill over a library
+# without that slice, never get it. The library logs each process it loads in
+# and empties the variable again, hence "<unset>" in the helper. It also notes
+# a process the child hook is missing from, so the relaunch must keep the hook.
+"${cc[@]}" -dynamiclib -x c -o "$work/self_removing.dylib" - <<'EOF'
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+__attribute__((constructor)) static void leave(void)
+{
+    int hooked = 0;
+    for (unsigned index = 0; index < _dyld_image_count(); ++index) {
+        if (strstr(_dyld_get_image_name(index), "libmillennium_child_hook")) hooked = 1;
+    }
+    const char* log = getenv("TEST_INSERT_LOG");
+    int fd = log ? open(log, O_WRONLY | O_APPEND | O_CREAT, 0644) : -1;
+    if (fd >= 0) {
+        dprintf(fd, "%s%s\n", getprogname(), hooked || strcmp(getprogname(), "steam_osx") == 0 ? "" : " (no child hook)");
+        close(fd);
+    }
+    unsetenv("DYLD_INSERT_LIBRARIES");
+}
+EOF
+other="$work/Other"
+cp "$steam" "$other"
+children=$(printf '\n%s' "$other")
+expected=$(printf '%s\n' "$hook" "<unset>" "$hhx64" "<unset>" "$hhx64")
+if [ "$(uname -m)" = arm64 ]; then
+    "${cc[0]}" -arch arm64e -x c -o "$work/arm64e" - <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(void)
+{
+    const char* inserts = getenv("DYLD_INSERT_LIBRARIES");
+    const char* handed = getenv("MILLENNIUM_LAUNCH_INSERTS");
+    printf("%s %s\n", inserts ? inserts : "<unset>", handed ? handed : "<unset>");
+    return 0;
+}
+EOF
+    children=$(printf '%s\n%s' "$children" "$work/arm64e")
+    expected=$(printf '%s\n%s' "$expected" "<unset> <unset>")
+fi
+reply=$(TEST_INSERT_LOG="$work/loaded" DYLD_INSERT_LIBRARIES="$work/self_removing.dylib" "$steam" "$cur/libmillennium_bootstrap.dylib" "$helper" <<< "$children")
+test "$reply" = "$expected"
+test "$(cat "$work/loaded")" = "$(printf '%s\n' steam_osx "Steam Helper")"
 
 mkfifo "$work/requests" "$work/replies"
 exec 3<>"$work/requests" 4<>"$work/replies"

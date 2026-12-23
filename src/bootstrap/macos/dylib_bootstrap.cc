@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -85,6 +86,76 @@ static void arm_exit_watchdog(void*)
 {
     static thread_local exit_watchdog watchdog;
     (void)&watchdog;
+}
+
+// Whether a ':'-separated library list already has this exact path.
+static bool has_entry(const std::string& inserts, const std::string& path)
+{
+    for (size_t start = 0; start <= inserts.size();) {
+        size_t end = inserts.find(':', start);
+        if (end == std::string::npos) end = inserts.size();
+        if (inserts.compare(start, end - start, path) == 0) return true;
+        start = end + 1;
+    }
+    return false;
+}
+
+// Whether dyld has this file loaded. Paths are compared after realpath, since
+// dyld may report an image under a different spelling than the variable used.
+static bool is_loaded_image(const std::string& path)
+{
+    char wanted[PATH_MAX], image[PATH_MAX];
+    if (!realpath(path.c_str(), wanted)) return false;
+    for (uint32_t index = 0, count = _dyld_image_count(); index < count; ++index) {
+        const char* name = _dyld_get_image_name(index);
+        if (name && realpath(name, image) && strcmp(image, wanted) == 0) return true;
+    }
+    return false;
+}
+
+// Returns, ':'-separated, the libraries dyld inserted into steam_osx at launch
+// that `inserts` does not list. They are read from the environment the kernel
+// recorded for the process (KERN_PROCARGS2) and kept only if they are loaded.
+// Some tools insert themselves into Steam and then unset DYLD_INSERT_LIBRARIES,
+// adding their entry back only to children whose environment has none. Once the
+// child hook is in the variable they back off, so without this the respawned
+// CEF browser would come up without them.
+static std::string launch_inserts_left_out(const std::string& inserts)
+{
+    std::string missing;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, getpid() };
+    size_t size = 0;
+    if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size <= sizeof(int)) return missing;
+    std::string args(size, '\0');
+    if (sysctl(mib, 3, args.data(), &size, nullptr, 0) != 0 || size <= sizeof(int)) return missing;
+
+    // Layout: argc, the executable path, NUL padding, argv, then envp.
+    int argc = 0;
+    memcpy(&argc, args.data(), sizeof(argc));
+    const char* cursor = args.data() + sizeof(int);
+    const char* const end = args.data() + size;
+    cursor += strnlen(cursor, end - cursor);
+    while (cursor < end && *cursor == '\0') ++cursor;
+    for (int index = 0; index < argc && cursor < end; ++index) cursor += strnlen(cursor, end - cursor) + 1;
+
+    static const char key[] = "DYLD_INSERT_LIBRARIES=";
+    for (; cursor < end; cursor += strnlen(cursor, end - cursor) + 1) {
+        const size_t length = strnlen(cursor, end - cursor);
+        if (length < sizeof(key) - 1 || strncmp(cursor, key, sizeof(key) - 1) != 0) continue;
+        const std::string value(cursor + sizeof(key) - 1, cursor + length);
+        for (size_t start = 0; start <= value.size();) {
+            size_t stop = value.find(':', start);
+            if (stop == std::string::npos) stop = value.size();
+            const std::string path = value.substr(start, stop - start);
+            if (!path.empty() && !has_entry(inserts, path) && !has_entry(missing, path) && is_loaded_image(path)) {
+                missing += missing.empty() ? path : ":" + path;
+                os_log(g_log, "passing %{public}s, inserted at launch, on to the CEF helpers", path.c_str());
+            }
+            start = stop + 1;
+        }
+        break;
+    }
+    return missing;
 }
 
 // A browser that started before the bootstrap needs a restart to pick up the hook.
@@ -164,6 +235,17 @@ __attribute__((constructor)) static void bootstrap_init()
     if (const char* existing = getenv("DYLD_INSERT_LIBRARIES"); existing && *existing) {
         inserts += ':';
         inserts += existing;
+    }
+    // Libraries inserted at launch that have since left the variable are handed
+    // to the child hook in a variable of their own. The hook relaunches only the
+    // Steam Helper processes with them inserted; every other child, such as an
+    // arm64e app that dyld would kill over a library without that slice, never
+    // sees them. Loading them with dlopen in the helper instead would come too
+    // late for libraries that interpose, since dyld applies interposing at launch.
+    if (const std::string left_out = launch_inserts_left_out(inserts); !left_out.empty()) {
+        setenv("MILLENNIUM_LAUNCH_INSERTS", left_out.c_str(), 1);
+    } else {
+        unsetenv("MILLENNIUM_LAUNCH_INSERTS");
     }
     setenv("DYLD_INSERT_LIBRARIES", inserts.c_str(), 1);
     setenv("MILLENNIUM_RUNTIME_PATH", runtime.c_str(), 1);
