@@ -97,6 +97,9 @@ if(UNIX AND NOT APPLE)
     millennium_configure_linux_host_rpath(hhx64)
 elseif(WIN32)
     target_link_libraries(hhx64 version)
+    # System libraries Rust's standard library needs. Corrosion finds them, but on Windows they don't
+    # reach this target, and without them the link fails on WaitOnAddress and NtReadFile.
+    target_link_libraries(hhx64 ntdll synchronization)
 
     if(MILLENNIUM_BUILD_TO_STEAM_PATH)
         include(${MILLENNIUM_BASE}/scripts/cmake/find_steam_path.cmake)
