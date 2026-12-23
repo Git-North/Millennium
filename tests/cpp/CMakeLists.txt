@@ -54,7 +54,12 @@ if(UNIX AND MILLENNIUM_BUILD_MAIN)
   target_include_directories(millennium_plugin_loading_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/include)
   target_compile_definitions(millennium_plugin_loading_tests PRIVATE GIT_COMMIT_HASH="test") # logger.h needs it
   target_link_libraries(millennium_plugin_loading_tests PRIVATE Millennium Catch2::Catch2WithMain nlohmann_json::nlohmann_json)
-  # One of the tests starts a plugin in the real host.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Millennium's Linux library contains its own C++ runtime. Keep it from picking up this program's copy of
+    # std::regex and the like, which crashes when plugins add browser hooks.
+    target_link_options(millennium_plugin_loading_tests PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/no_exports.map")
+  endif()
+  # Most of the tests start plugins in the real host.
   add_dependencies(millennium_plugin_loading_tests ${MILLENNIUM_RTB_NAME})
   add_test(NAME millennium_plugin_loading_tests COMMAND millennium_plugin_loading_tests)
   # Keeps the tests away from the user's own plugins and config.
