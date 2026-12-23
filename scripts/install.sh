@@ -50,10 +50,12 @@ format_size() {
 
 verify_platform() {
     case $(uname -sm) in
-        "Linux x86_64") echo "linux-x86_64" ;;
+        # Steam for Linux is an x86 program. On ARM it runs in an emulator, on Asahi Linux inside a muvm virtual
+        # machine that sees this system's files, and Millennium is loaded into it there.
+        "Linux x86_64"|"Linux aarch64") echo "linux-x86_64" ;;
         # Steam runs natively, so a shell under Rosetta still needs the arm64 build.
         Darwin*) [ "$(sysctl -in hw.optional.arm64)" = 1 ] && echo "darwin-arm64" || echo "darwin-x86_64" ;;
-        *) log "Unsupported platform $(uname -sm). Millennium supports Linux x86_64 and macOS."; exit 1 ;;
+        *) log "Unsupported platform $(uname -sm). Millennium supports Linux (x86_64, and aarch64 where Steam runs in an emulator) and macOS." >&2; exit 1 ;;
     esac
 }
 
@@ -84,6 +86,8 @@ is_debian_based() {
 }
 
 check_ssl_i386() {
+    # An emulator brings its own x86 libraries, which can't be checked from outside it.
+    [ "$(uname -m)" = x86_64 ] || return 0
     is_debian_based || return 0
     dpkg -s libssl-dev:i386 &>/dev/null && return 0
     warn "missing dependency: libssl-dev:i386"
@@ -264,7 +268,7 @@ main() {
         exit
     fi
 
-    target=$(verify_platform)
+    target=$(verify_platform) || exit 1
     check_dependencies
     check_ssl_i386
 

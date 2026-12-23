@@ -17,6 +17,12 @@ list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 
 add_subdirectory(cpp)
 
+find_program(JQ_EXECUTABLE jq)
+if(UNIX AND JQ_EXECUTABLE)
+    add_test(NAME linux_install_platforms
+        COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/linux/install_platforms.sh" "${CMAKE_SOURCE_DIR}/scripts/install.sh")
+endif()
+
 if(MILLENNIUM_BUILD_MAIN)
     add_subdirectory(lua)
     if(APPLE)
