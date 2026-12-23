@@ -44,6 +44,7 @@ head::theme_webkit_mgr::theme_webkit_mgr(std::shared_ptr<plugin_manager> plugin_
 
 void head::theme_webkit_mgr::unregister_all()
 {
+    std::lock_guard<std::mutex> lock(m_registered_hooks_mutex);
     for (auto& id : m_registered_hooks) {
         m_network_hook_ctl->remove_hook(id);
     }
@@ -127,12 +128,14 @@ std::vector<head::theme_webkit_mgr::webkit_item> head::theme_webkit_mgr::parse_c
 unsigned long long head::theme_webkit_mgr::add_browser_hook(const std::string& path, const std::string& regex, network_hook_ctl::TagTypes type)
 {
     unsigned long long hook_id = m_network_hook_ctl->add_hook({ path, std::regex(regex), type });
+    std::lock_guard<std::mutex> lock(m_registered_hooks_mutex);
     m_registered_hooks.push_back(hook_id);
     return hook_id;
 }
 
 bool head::theme_webkit_mgr::remove_browser_hook(unsigned long long hookId)
 {
+    std::lock_guard<std::mutex> lock(m_registered_hooks_mutex);
     auto it = std::find(m_registered_hooks.begin(), m_registered_hooks.end(), hookId);
     if (it != m_registered_hooks.end()) {
         m_registered_hooks.erase(it);
